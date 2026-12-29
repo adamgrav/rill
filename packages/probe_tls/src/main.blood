@@ -1,0 +1,10 @@
+namespace probe_tls
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, secure.Shim, secure.OpenSSL } {
+        match move (try probe.run()) {
+            .Ok(_) => 0
+            .Err(e) => { std.sys.Stdio.eprintln(probe.label(e)); 1 }
+        }
+    }
+}

@@ -116,6 +116,20 @@ fn Decoder.octet(mut d: Decoder, c: u8) fails { Error } {
     }
 }
 
+/// Parse only through the final header terminator. This lets a client
+/// inspect a response before committing any body bytes to its sink.
+pub fn Decoder.headers(mut d: Decoder, input: [u8]) -> u64 fails { Error } {
+    errdefer { d.step = .Broken }
+    if d.step == .Broken || d.started() { fail Error.State }
+    let pos: u64 = 0
+    while pos < input.len() && !d.started() {
+        d.octet(input[pos])?
+        pos += 1
+    }
+    if d.done() && pos < input.len() { fail Error.ExtraData }
+    pos
+}
+
 /// Consume framing until the next body span or exhaustion of this input.
 /// Any error is terminal. The connection must then be discarded.
 pub fn Decoder.pull(mut d: Decoder, input: [u8]) -> Piece fails { Error } {

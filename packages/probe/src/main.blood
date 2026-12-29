@@ -1,3 +1,79 @@
 namespace probe
 
-pub fn main() -> u8 { 0 }
+// Synthetic harness. The IP cannot come from an argument, and output
+// creation is exclusive. A real sink decides when to publish the bytes.
+pub fn run() needs { transport.Network, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { rill.Error } {
+    let args = std.os.args()
+    if args.len() != 10 { fail rill.Error.BadRequest }
+    let port = std.num.parse_u64(args[0]) ?? fail rill.Error.BadRequest
+    let count = std.num.parse_u64(args[3]) ?? fail rill.Error.BadRequest
+    let idle = std.num.parse_u64(args[4]) ?? fail rill.Error.BadRequest
+    let total = std.num.parse_u64(args[5]) ?? fail rill.Error.BadRequest
+    let stop = std.num.parse_u64(args[6]) ?? fail rill.Error.BadRequest
+    if port == 0 || port > 65535 || count == 0 || count > 10000 || stop > 600000 { fail rill.Error.BadRequest }
+    let request: Option<rill.Interval> = .None
+    if args[7] != "-" {
+        let start = std.num.parse_u64(args[7]) ?? fail rill.Error.BadRequest
+        request = .Some(rill.Interval { first: start, tag: "\"one\"" })
+    }
+    let origin = transport.Origin { ip: "127.0.0.1", host: args[8].clone(), port: port.to_u16(),
+        secure: args[9] != "-", ca_file: if args[9] == "-" { "" } else { args[9].clone() } }
+    let limits = transport.Limits { idle_ms: idle, total_ms: total, connect_ms: std.num.min(idle, 15000) }
+    let dest = std.sys.Fs.open(args[2], .CreateNew) ?? fail rill.Error.Transfer
+    defer std.sys.Fs.close_quiet(move dest)
+    let begin = std.sys.Clock.now()
+    let wait = stop * 1000000
+    let c = transport.Client.connect(origin, limits, { => wait > 0 && std.sys.Clock.now() - begin >= wait })?
+    defer transport.Client.close(move c)
+    let first: u64 = 0
+    let bytes: u64 = 0
+    for _ in 0..count {
+        c.get(args[1], request, { => wait > 0 && std.sys.Clock.now() - begin >= wait })?
+        let code = c.response().code
+        if code != 200 && code != 206 && code != 204 {
+            let delay = std.num.parse_u64(c.response().retry_after) ?? 0
+            std.sys.Stdio.eprintln("status $code wait $delay")
+            fail rill.Error.Protocol
+        }
+        loop {
+            let data = c.read({ => wait > 0 && std.sys.Clock.now() - begin >= wait })?
+            if data.is_empty() { break }
+            if first == 0 { first = std.sys.Clock.now() - begin }
+            bytes += data.len()
+            std.sys.Fs.write_all(dest, data) ?? fail rill.Error.Transfer
+        }
+    }
+    std.sys.Fs.sync(dest, .Ordered) ?? fail rill.Error.Transfer
+    let elapsed = std.sys.Clock.now() - begin
+    let reusable = c.available()
+    std.sys.Stdio.write_out("ok $bytes $first $elapsed $reusable\n") ?? fail rill.Error.Transfer
+}
+
+pub fn label(e: rill.Error) -> str {
+    match e {
+        .Timeout => "timeout"
+        .Canceled => "canceled"
+        .Closed => "closed"
+        .Truncated => "truncated"
+        .WrongRange => "range"
+        .BadRequest => "request"
+        .Connect => "connect"
+        .Trust => "trust"
+        .Transfer => "transfer"
+        .State => "state"
+        .ExtraData => "excess"
+        .TooLarge => "limit"
+        .Overflow => "overflow"
+        .Unsupported => "unsupported"
+        .Protocol => "protocol"
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, transport.Tls.Unavailable } {
+        match move (try run()) {
+            .Ok(_) => 0
+            .Err(e) => { std.sys.Stdio.eprintln(label(e)); 1 }
+        }
+    }
+}

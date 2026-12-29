@@ -1,0 +1,14 @@
+Package {
+    name: "secure"
+    version: "0.0.1"
+    src: "src"
+    caps: [.Net, .Clock]
+    deps: [Dep { name: "transport", caps: [.Net, .Clock] }]
+    ffi: Ffi {
+        symbols: ["rill_*"]
+        common: Link {
+            c_sources: ["native/openssl.c"]
+            libs: ["ssl", "crypto"]
+        }
+    }
+}

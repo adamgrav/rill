@@ -1,0 +1,13 @@
+Package {
+    name: "probe_tls"
+    version: "0.0.1"
+    src: "src"
+    entry: "probe_tls.main"
+    caps: [.Net, .Clock, .Stdio, .Env, .Fs]
+    deps: [
+        Dep { name: "rill" },
+        Dep { name: "transport", caps: [.Net, .Clock] },
+        Dep { name: "secure", allow_ffi: true, caps: [.Net, .Clock] },
+        Dep { name: "probe", caps: [.Net, .Clock, .Stdio, .Env, .Fs] }
+    ]
+}

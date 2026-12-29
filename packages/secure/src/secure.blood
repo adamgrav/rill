@@ -1,0 +1,27 @@
+namespace secure
+
+pub extern service Shim {
+    fn open(socket: i32, host: std.ffi.CStr, ca: std.ffi.CStr) -> u64 = "rill_open";
+    fn handshake(id: u64) -> i32 = "rill_handshake";
+    fn send(id: u64, bytes: [u8]) -> i32 = "rill_send";
+    fn read(id: u64, mut bytes: [u8]) -> i32 = "rill_read";
+    fn close(id: u64, graceful: i32) = "rill_free";
+}
+
+pub layer OpenSSL: transport.Tls needs { Shim } {
+    fn open(socket: i32, host: str, ca: str) -> u64 {
+        provide { std.mem.Arena } {
+            let name = std.ffi.CStr.from_str(host) ?? return 0
+            let trust = std.ffi.CStr.from_str(ca) ?? return 0
+            Shim.open(socket, name, trust)
+        }
+    }
+
+    fn handshake(id: u64) -> i32 { Shim.handshake(id) }
+
+    fn send(id: u64, bytes: [u8]) -> i32 { Shim.send(id, bytes) }
+
+    fn read(id: u64, mut bytes: [u8]) -> i32 { Shim.read(id, mut bytes) }
+
+    fn close(id: u64, graceful: bool) { Shim.close(id, if graceful { 1 } else { 0 }) }
+}

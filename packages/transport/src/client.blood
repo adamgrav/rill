@@ -1,0 +1,218 @@
+namespace transport
+
+pub bundle Network = { std.sys.Net, std.sys.Poll, std.sys.Clock, Tls }
+
+/// There is no implicit resolution, redirect or reconnection. An IP
+/// address pins the socket destination, while host drives Host and TLS.
+pub struct Origin {
+    pub ip: str
+    pub host: str
+    pub port: u16
+    pub secure: bool = false
+    pub ca_file: str = ""
+}
+
+@derive(Copy)
+pub struct Limits {
+    pub connect_ms: u64 = 15000
+    pub idle_ms: u64 = 45000
+    pub total_ms: u64 = 300000
+}
+
+fn Limits.valid(l: Limits) -> bool {
+    l.connect_ms > 0 && l.connect_ms <= 600000 && l.idle_ms > 0 && l.idle_ms <= 3600000 &&
+        l.total_ms > 0 && l.total_ms <= 86400000
+}
+
+const WINDOW: u64 = 131072
+
+/// One nonblocking socket for successive GETs to exactly one origin.
+/// After an error or cancellation, discard the connection. A stale
+/// keep-alive is never silently retried by this layer.
+pub linear struct Client {
+    priv fd: std.os.Fd
+    priv poll: std.sys.Poller
+    priv events: Vec<std.sys.PollEvent> = Vec.new()
+    priv writing: bool = true
+    priv tls: u64 = 0
+    priv host: str
+    priv port: u16
+    priv limits: Limits
+    priv start: u64
+    priv last: u64
+    priv opening: bool = true
+    priv fresh: bool = true
+    priv failed: bool = false
+    priv decoder: rill.Decoder = rill.Decoder.new(.None)
+    priv buffer: std.bytes.Bytes = std.bytes.Bytes.with_capacity(WINDOW)
+    priv at: u64 = 0
+    priv end: u64 = 0
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, Tls } {
+    let Client { fd, poll, tls, failed, opening, .. } = move c
+    if tls != 0 { Tls.close(tls, !opening && !failed) }
+    std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn Client.remaining(c: Client, stop: () -> bool) -> u64 needs { std.sys.Clock } fails { rill.Error } {
+    if stop() { fail rill.Error.Canceled }
+    let now = std.sys.Clock.now()
+    let age = now - c.start
+    let idle = now - c.last
+    let total = (if c.opening { c.limits.connect_ms } else { c.limits.total_ms }) * 1000000
+    let gap = if c.opening { total } else { c.limits.idle_ms * 1000000 }
+    if age >= total || idle >= gap { fail rill.Error.Timeout }
+    std.num.min(total - age, gap - idle)
+}
+
+fn Client.wait(mut c: Client, write: bool, stop: () -> bool) needs { std.sys.Poll, std.sys.Clock } fails { rill.Error } {
+    if c.writing != write {
+        let interest = if write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+        std.sys.Poll.modify_fd(mut c.poll, c.fd.borrow(), std.sys.Token { raw: 1 }, interest) ?? fail rill.Error.Transfer
+        c.writing = write
+    }
+    loop {
+        let nanos = std.num.min(c.remaining(stop)?, 50000000)
+        let count = std.sys.Poll.wait(mut c.poll, mut c.events, .Some(nanos)) ?? fail rill.Error.Transfer
+        if count > 0 { return }
+    }
+}
+
+fn Client.progress(mut c: Client, code: i32, stop: () -> bool) needs { std.sys.Poll, std.sys.Clock } fails { rill.Error } {
+    if code == UNTRUSTED { fail rill.Error.Trust }
+    if code != WANT_READ && code != WANT_WRITE { fail rill.Error.Transfer }
+    c.wait(code == WANT_WRITE, stop)?
+}
+
+pub fn Client.connect(origin: Origin, limits: Limits, stop: () -> bool) -> Client needs { Network } fails { rill.Error } {
+    if !limits.valid() || origin.port == 0 || !rill.valid_host(origin.host) ||
+        (!origin.secure && !origin.ca_file.is_empty()) { fail rill.Error.BadRequest }
+    let addr = std.sys.SocketAddr.parse_ip(origin.ip, origin.port) ?? fail rill.Error.BadRequest
+    if stop() { fail rill.Error.Canceled }
+    let now = std.sys.Clock.now()
+    let opening = std.sys.Net.connect_start(addr) ?? fail rill.Error.Connect
+    let pending = false
+    let fd = match move opening {
+        .InProgress { fd } => { pending = true; move fd }
+        .Connected { fd } => move fd
+    }
+    let poll = std.sys.Poll.open() ?? { std.sys.Net.close_quiet(move fd); fail rill.Error.Connect }
+    let c = Client { fd, poll, host: origin.host.clone(), port: origin.port, start: now, last: now, limits }
+    errdefer Client.close(move c)
+    std.sys.Poll.register_fd(mut c.poll, c.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable)) ?? fail rill.Error.Connect
+    if pending {
+        c.wait(true, stop)?
+        std.sys.Net.connect_finish(c.fd) ?? fail rill.Error.Connect
+    }
+    if origin.secure {
+        c.tls = Tls.open(c.fd.borrow().raw_fd(), origin.host, origin.ca_file)
+        if c.tls == 0 { fail rill.Error.Trust }
+        loop {
+            let _ = c.remaining(stop)?
+            let status = Tls.handshake(c.tls)
+            if status == 1 { break }
+            c.progress(status, stop)?
+        }
+    }
+    let _ = c.remaining(stop)?
+    c.opening = false
+    move c
+}
+
+fn Client.send_request(mut c: Client, bytes: std.bytes.Bytes, stop: () -> bool) needs { Network } fails { rill.Error } {
+    let sent: u64 = 0
+    while sent < bytes.len() {
+        let _ = c.remaining(stop)?
+        if c.tls == 0 {
+            match move (try std.sys.Net.send_from(c.fd, bytes, sent)) {
+                .Ok(n) => {
+                    if n == 0 { fail rill.Error.Closed }
+                    sent += n
+                }
+                .Err(issue) => {
+                    if issue.kind.is_interrupted() { continue }
+                    if issue.kind != .WouldBlock { fail rill.Error.Transfer }
+                    c.wait(true, stop)?
+                    continue
+                }
+            }
+        } else {
+            let code = Tls.send(c.tls, bytes.view_range(sent, bytes.len()))
+            if code == 0 { fail rill.Error.Closed }
+            if code < 0 { c.progress(code, stop)?; continue }
+            sent += code.to_u64()
+        }
+        c.last = std.sys.Clock.now()
+    }
+}
+
+fn Client.refill(mut c: Client, stop: () -> bool) needs { Network } fails { rill.Error } {
+    if c.at < c.end { return }
+    c.at = 0
+    c.end = 0
+    loop {
+        let _ = c.remaining(stop)?
+        if c.tls == 0 {
+            c.buffer.clear()
+            match move (try std.sys.Net.recv_upto(c.fd, mut c.buffer, WINDOW)) {
+                .Ok(n) => { c.end = n }
+                .Err(issue) => {
+                    if issue.kind.is_interrupted() { continue }
+                    if issue.kind != .WouldBlock { fail rill.Error.Transfer }
+                    c.wait(false, stop)?
+                    continue
+                }
+            }
+        } else {
+            c.buffer.resize(WINDOW, 0)
+            let code = Tls.read(c.tls, mut c.buffer.slice_mut(0, WINDOW))
+            if code < 0 { c.progress(code, stop)?; continue }
+            c.end = code.to_u64()
+        }
+        if c.end == 0 { c.decoder.finish()? }
+        c.last = std.sys.Clock.now()
+        return
+    }
+}
+
+pub fn Client.available(c: Client) -> bool {
+    !c.failed && (c.fresh || (c.decoder.reusable() && c.at == c.end))
+}
+
+pub fn Client.response(c: Client) -> view rill.Response from { c } { c.decoder.response() }
+
+/// Returns as soon as the complete final header is available. The caller
+/// can now inspect status and delay without waiting for any error body.
+pub fn Client.get(mut c: Client, target: str, range: Option<rill.Interval>, stop: () -> bool) needs { Network } fails { rill.Error } {
+    errdefer { c.failed = true }
+    if !c.available() { fail rill.Error.State }
+    c.fresh = false
+    c.start = std.sys.Clock.now()
+    c.last = c.start
+    let tx = rill.request(c.host, c.port, target, range)?
+    c.decoder = rill.Decoder.new(range)
+    c.send_request(tx, stop)?
+    while !c.decoder.started() {
+        c.refill(stop)?
+        c.at += c.decoder.headers(c.buffer.view_range(c.at, c.end))?
+    }
+}
+
+/// A borrowed payload slice valid until the next operation on the client.
+/// An empty slice means a complete body. Truncation always fails.
+pub fn Client.read(mut c: Client, stop: () -> bool) -> [u8] from { c } needs { Network } fails { rill.Error } {
+    errdefer { c.failed = true }
+    if c.fresh || c.failed { fail rill.Error.State }
+    while !c.decoder.done() {
+        let _ = c.remaining(stop)?
+        c.refill(stop)?
+        if c.decoder.done() { break }
+        let piece = c.decoder.pull(c.buffer.view_range(c.at, c.end))?
+        let begin = c.at + piece.start
+        c.at += piece.used
+        if piece.len > 0 { return c.buffer.view_range(begin, begin + piece.len) }
+    }
+    c.buffer.view_range(0, 0)
+}

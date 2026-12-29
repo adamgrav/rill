@@ -1,0 +1,7 @@
+Package {
+    name: "transport"
+    version: "0.0.1"
+    caps: [.Net, .Clock]
+    src: "src"
+    deps: [Dep { name: "rill" }]
+}

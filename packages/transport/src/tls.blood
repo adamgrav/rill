@@ -1,0 +1,25 @@
+namespace transport
+
+// Optional nonblocking TLS service. The default provider fails closed.
+// Operations return a positive count, 0 at EOF or one of the values below.
+// Open and close are paired by Client, whose socket owns the descriptor.
+pub const WANT_READ: i32 = -1
+pub const WANT_WRITE: i32 = -2
+pub const UNTRUSTED: i32 = -3
+pub const BROKEN: i32 = -4
+
+pub service Tls default Tls.Unavailable {
+    fn open(socket: i32, host: str, ca: str) -> u64;
+    fn handshake(id: u64) -> i32;
+    fn send(id: u64, bytes: [u8]) -> i32;
+    fn read(id: u64, mut bytes: [u8]) -> i32;
+    fn close(id: u64, graceful: bool);
+}
+
+pub layer Tls.Unavailable: Tls {
+    fn open(_socket: i32, _host: str, _ca: str) -> u64 { 0 }
+    fn handshake(_id: u64) -> i32 { BROKEN }
+    fn send(_id: u64, _bytes: [u8]) -> i32 { BROKEN }
+    fn read(_id: u64, mut _bytes: [u8]) -> i32 { BROKEN }
+    fn close(_id: u64, _graceful: bool) {}
+}
