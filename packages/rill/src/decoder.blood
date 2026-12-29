@@ -1,0 +1,166 @@
+namespace rill
+
+@derive(Copy, Eq)
+enum Step { Status, Fields, Fixed, UntilClose, Size, Data, Carriage, Newline, Trailers, End, Broken }
+
+/// A span in the caller's input. Consume exactly 'used' bytes. If len is
+/// positive, write input[start..start+len] before reusing the input buffer.
+@derive(Copy)
+pub struct Piece {
+    pub used: u64
+    pub start: u64 = 0
+    pub len: u64 = 0
+}
+
+/// A single response, including interim headers. Body bytes are never
+/// buffered by the decoder. There is intentionally no pipelining.
+pub struct Decoder {
+    priv step: Step = .Status
+    priv line: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv carriage: bool = false
+    priv budget: u64 = 32768
+    priv interim: u64 = 0
+    priv want: Option<Interval> = .None
+    priv expect: Option<u64> = .None
+    priv left: u64 = 0
+    priv eof: bool = false
+    priv head: Response = Response {}
+    priv total: u64 = 0
+}
+
+pub fn Decoder.new(want: Option<Interval>) -> Decoder { Decoder { want: want.clone() } }
+
+pub fn Decoder.done(d: Decoder) -> bool { d.step == .End }
+
+pub fn Decoder.started(d: Decoder) -> bool {
+    d.step != .Status && d.step != .Fields && d.step != .Broken
+}
+
+pub fn Decoder.received(d: Decoder) -> u64 { d.total }
+
+pub fn Decoder.response(d: Decoder) -> view Response from { d } { d.head }
+
+pub fn Decoder.reusable(d: Decoder) -> bool { d.done() && !d.head.close && !d.eof }
+
+fn Decoder.complete(mut d: Decoder) fails { Error } {
+    if (d.expect ?? d.total) != d.total { fail Error.WrongRange }
+    d.step = .End
+}
+
+fn Decoder.end_fields(mut d: Decoder) fails { Error } {
+    let code = d.head.code
+    if code < 200 || code == 204 {
+        if d.head.length.is_some() || d.head.chunked { fail Error.Protocol }
+        if code < 200 {
+            d.interim += 1
+            if d.interim > 8 { fail Error.TooLarge }
+            d.head = Response { close: d.head.close }
+            d.step = .Status
+            return
+        }
+    }
+    d.expect = d.head.expected(d.want)?
+    if code == 204 || code == 304 { d.complete()?; return }
+    if d.head.chunked {
+        d.step = .Size
+    } else if d.head.length is .Some(n) {
+        d.left = n
+        if n == 0 { d.complete()? } else { d.step = .Fixed }
+    } else {
+        d.head.close = true
+        d.step = .UntilClose
+    }
+}
+
+fn Decoder.accept(mut d: Decoder, text: str) fails { Error } {
+    match d.step {
+        .Status => {
+            d.head.code = status(text)?
+            d.step = .Fields
+        }
+        .Fields => {
+            if text.is_empty() { d.end_fields()? } else { d.head.field(text, false)? }
+        }
+        .Size => {
+            let count = chunk_length(text)?
+            if count > std.u64.MAX - d.total { fail Error.Overflow }
+            if d.expect is .Some(max) && d.total + count > max { fail Error.WrongRange }
+            d.left = count
+            if count == 0 { d.step = .Trailers; d.budget = 8192 }
+            else { d.step = .Data }
+        }
+        .Trailers => {
+            if text.is_empty() { d.complete()? } else { d.head.field(text, true)? }
+        }
+        _ => fail Error.State
+    }
+}
+
+fn Decoder.octet(mut d: Decoder, c: u8) fails { Error } {
+    if d.step != .Size {
+        if d.budget == 0 { fail Error.TooLarge }
+        d.budget -= 1
+    }
+    if d.carriage {
+        if c != '\n' { fail Error.Protocol }
+        d.carriage = false
+        let text = d.line.to_str() ?? fail Error.Protocol
+        d.line.clear()
+        d.accept(text)?
+    } else if c == '\r' {
+        d.carriage = true
+    } else {
+        if (c < 32 && c != '\t') || c > 126 { fail Error.Protocol }
+        if d.line.len() >= 8192 { fail Error.TooLarge }
+        d.line.push_byte(c)
+    }
+}
+
+/// Consume framing until the next body span or exhaustion of this input.
+/// Any error is terminal. The connection must then be discarded.
+pub fn Decoder.pull(mut d: Decoder, input: [u8]) -> Piece fails { Error } {
+    errdefer { d.step = .Broken }
+    if d.step == .Broken { fail Error.State }
+    let at: u64 = 0
+    while at < input.len() {
+        match d.step {
+            .End => fail Error.ExtraData
+            .Broken => fail Error.State
+            .Fixed | .UntilClose | .Data => {
+                let n = if d.step == .UntilClose { input.len()-at } else { std.num.min(d.left, input.len()-at) }
+                if n > std.u64.MAX - d.total { fail Error.Overflow }
+                d.total += n
+                if d.expect is .Some(limit) && d.total > limit { fail Error.WrongRange }
+                if d.step != .UntilClose {
+                    d.left -= n
+                    if d.left == 0 {
+                        if d.step == .Fixed {
+                            if at + n < input.len() { fail Error.ExtraData }
+                            d.complete()?
+                        } else { d.step = .Carriage }
+                    }
+                }
+                return Piece { used: at + n, start: at, len: n }
+            }
+            .Carriage => {
+                if input[at] != '\r' { fail Error.Protocol }
+                d.step = .Newline
+            }
+            .Newline => {
+                if input[at] != '\n' { fail Error.Protocol }
+                d.step = .Size
+            }
+            _ => d.octet(input[at])?
+        }
+        at += 1
+    }
+    Piece { used: at }
+}
+
+/// Call only on actual transport EOF. Never reinterpret a timeout as EOF.
+pub fn Decoder.finish(mut d: Decoder) fails { Error } {
+    errdefer { d.step = .Broken }
+    d.eof = true
+    if d.step == .UntilClose { d.complete()? }
+    else if d.step != .End { fail Error.Truncated }
+}

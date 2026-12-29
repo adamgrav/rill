@@ -1,0 +1,59 @@
+namespace rill
+
+fn hex_value(c: u8) -> u64 fails { Error } {
+    if digit(c) { return (c - '0').to_u64() }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u64() + 10 }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u64() + 10 }
+    fail Error.Protocol
+}
+
+fn skip_space(s: str, i: u64) -> u64 {
+    let pos = i
+    while pos < s.len() && (s.byte(pos) == ' ' || s.byte(pos) == '\t') { pos += 1 }
+    pos
+}
+
+fn token_end(s: str, start: u64) -> u64 fails { Error } {
+    let pos = start
+    while pos < s.len() && token_byte(s.byte(pos)) { pos += 1 }
+    if pos == start { fail Error.Protocol }
+    pos
+}
+
+fn quoted_end(s: str, start: u64) -> u64 fails { Error } {
+    let pos = start + 1
+    while pos < s.len() {
+        let c = s.byte(pos)
+        pos += 1
+        if c == '"' { return pos }
+        if c == '\\' {
+            if pos == s.len() { fail Error.Protocol }
+            pos += 1
+        }
+    }
+    fail Error.Protocol
+}
+
+fn chunk_length(line: str) -> u64 fails { Error } {
+    let pos: u64 = 0
+    let size: u64 = 0
+    while pos < line.len() && hexadecimal(line.byte(pos)) {
+        let d = hex_value(line.byte(pos))?
+        if size > (std.u64.MAX - d) / 16 { fail Error.Overflow }
+        size = size * 16 + d
+        pos += 1
+    }
+    if pos == 0 { fail Error.Protocol }
+    while pos < line.len() {
+        pos = skip_space(line, pos)
+        if pos >= line.len() || line.byte(pos) != ';' { fail Error.Protocol }
+        pos = token_end(line, skip_space(line, pos + 1))?
+        let eq = skip_space(line, pos)
+        if eq < line.len() && line.byte(eq) == '=' {
+            pos = skip_space(line, eq + 1)
+            if pos == line.len() { fail Error.Protocol }
+            pos = if line.byte(pos) == '"' { quoted_end(line, pos)? } else { token_end(line, pos)? }
+        }
+    }
+    size
+}

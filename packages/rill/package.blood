@@ -1,0 +1,6 @@
+Package {
+    name: "rill"
+    version: "0.0.1"
+    caps: []
+    src: "src"
+}

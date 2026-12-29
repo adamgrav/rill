@@ -1,0 +1,7 @@
+.work/
+.blood/
+target/
+__pycache__/
+.direnv/
+result
+.DS_Store

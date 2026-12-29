@@ -1,0 +1,8 @@
+namespace rill
+
+/// Errors never include the host, request target or header contents.
+@derive(Copy, Eq)
+pub enum Error {
+    BadRequest, Protocol, Unsupported, TooLarge, Truncated, Overflow, ExtraData,
+    WrongRange, Closed, State, Connect, Transfer, Timeout, Canceled, Trust
+}

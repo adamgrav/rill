@@ -1,0 +1,99 @@
+namespace rill
+
+/// A contiguous byte interval. Endpoints are inclusive. Supply the prior
+/// strong ETag and total for a resume. A missing last requests the suffix.
+@derive(Eq)
+pub struct Interval {
+    pub first: u64
+    pub last: Option<u64> = .None
+    pub total: Option<u64> = .None
+    pub tag: str = ""
+}
+
+fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn decimal(value: str) -> u64 fails { Error } {
+    if value.is_empty() { fail Error.Protocol }
+    let n: u64 = 0
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !digit(c) { fail Error.Protocol }
+        let d = (c - '0').to_u64()
+        if n > (std.u64.MAX - d) / 10 { fail Error.Overflow }
+        n = n * 10 + d
+    }
+    n
+}
+
+fn strong(value: str) -> bool {
+    if value.len() < 2 || !value.starts_with("\"") || !value.ends_with("\"") { return false }
+    for i in 1..value.len()-1 {
+        let c = value.byte(i)
+        if c < 33 || c > 126 || c == '"' { return false }
+    }
+    true
+}
+
+fn Interval.valid(r: Interval) -> bool {
+    if r.last is .Some(end) && end < r.first { return false }
+    if r.total is .Some(size) && (r.first >= size || (r.last ?? r.first) >= size) { return false }
+    r.tag.is_empty() || (r.tag.len() <= 4096 && strong(r.tag))
+}
+
+fn alpha(c: u8) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
+
+fn hexadecimal(c: u8) -> bool {
+    digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+/// ASCII DNS name (or IPv4 literal). A separate typed socket address chooses
+/// where to dial. In particular, never put a raw URL in a Host field.
+pub fn valid_host(host: str) -> bool {
+    if host.len() > 253 || host.is_empty() { return false }
+    for label in host.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for i in 0..label.len() {
+            let c = label.byte(i)
+            if !alpha(c) && !digit(c) && c != '-' { return false }
+        }
+    }
+    true
+}
+
+fn target_char(c: u8) -> bool {
+    for value in b"-._~!$&'()*+,;=:@/?" { if value == c { return true } }
+    false
+}
+
+fn valid_target(target: str) -> bool {
+    if target.len() > 8192 || !target.starts_with("/") || target.starts_with("//") { return false }
+    let i: u64 = 0
+    while i < target.len() {
+        let c = target.byte(i)
+        if c == '%' {
+            if i + 2 >= target.len() || !hexadecimal(target.byte(i+1)) || !hexadecimal(target.byte(i+2)) { return false }
+            i += 3
+            continue
+        }
+        if !alpha(c) && !digit(c) && !target_char(c) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Serialize a single HTTP/1.1 GET. Does not accept arbitrary header lines.
+/// Explicit port is always included, so there is no implicit scheme change.
+pub fn request(host: str, port: u16, target: str, range: Option<Interval>) -> std.bytes.Bytes fails { Error } {
+    if !valid_host(host) || port == 0 || !valid_target(target) { fail Error.BadRequest }
+    let out = std.bytes.Bytes.new()
+    out.push_str("GET $target HTTP/1.1\r\nHost: $host:$port\r\nAccept: */*\r\nAccept-Encoding: identity\r\n")
+    if range is .Some(r) {
+        if !r.valid() { fail Error.BadRequest }
+        out.push_str("Range: bytes=${r.first}-")
+        if r.last is .Some(n) { out.push_u64(n) }
+        out.push_str("\r\n")
+        if !r.tag.is_empty() { out.push_str("If-Range: ${r.tag}\r\n") }
+    }
+    out.push_str("\r\n")
+    out
+}

@@ -1,0 +1,114 @@
+namespace rill
+
+/// Only fields used for framing or download decisions are retained.
+pub struct Response {
+    pub code: u64 = 0
+    pub length: Option<u64> = .None
+    pub span: Option<Interval> = .None
+    pub tag: str = ""
+    pub retry_after: str = ""
+    pub chunked: bool = false
+    pub close: bool = false
+    unsatisfied: bool = false
+}
+
+fn token_byte(c: u8) -> bool {
+    if digit(c) || alpha(c) { return true }
+    for value in b"!#$%&'*+-.^_`|~" { if value == c { return true } }
+    false
+}
+
+fn token(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() { if !token_byte(s.byte(i)) { return false } }
+    true
+}
+
+fn status(line: str) -> u64 fails { Error } {
+    if line.len() < 13 || !line.starts_with("HTTP/1.1 ") || line.byte(12) != ' ' { fail Error.Protocol }
+    let code = decimal(line[9..12])?
+    if code < 100 || code > 599 { fail Error.Protocol }
+    if code == 101 { fail Error.Unsupported }
+    code
+}
+
+fn Response.content_range(mut r: Response, value: str) fails { Error } {
+    if r.span.is_some() || r.unsatisfied || !std.text.ascii_lower_str(value).starts_with("bytes ") {
+        fail Error.Protocol
+    }
+    let text = value[6..]
+    let slash = std.text.find_byte_in(text, 0, text.len(), '/')
+    if slash >= text.len() { fail Error.Protocol }
+    let total = decimal(text[slash+1..])?
+    if text[..slash] == "*" {
+        if r.code != 416 { fail Error.Protocol }
+        r.unsatisfied = true
+        return
+    }
+    let dash = std.text.find_byte_in(text, 0, slash, '-')
+    if dash >= slash { fail Error.Protocol }
+    let lo = decimal(text[..dash])?
+    let hi = decimal(text[dash+1..slash])?
+    if lo > hi || hi >= total || r.code != 206 { fail Error.Protocol }
+    r.span = .Some(Interval { first: lo, last: .Some(hi), total: .Some(total) })
+}
+
+fn Response.field(mut r: Response, line: str, trailer: bool) fails { Error } {
+    let colon = std.text.find_byte_in(line, 0, line.len(), ':')
+    if colon == line.len() || !token(line[..colon]) { fail Error.Protocol }
+    let name = std.text.ascii_lower_str(line[..colon].clone())
+    let value = line[colon+1..].trim()
+    if trailer {
+        // Trailer fields cannot change a decision made before streaming.
+        if name == "transfer-encoding" || name == "content-length" || name == "content-range" ||
+           name == "connection" || name == "host" || name == "trailer" || name == "etag" ||
+           name == "content-encoding" || name == "retry-after" || name == "upgrade" { fail Error.Protocol }
+        return
+    }
+    if name == "content-length" {
+        if r.length.is_some() || r.chunked { fail Error.Protocol }
+        r.length = .Some(decimal(value)?)
+    } else if name == "transfer-encoding" {
+        if r.length.is_some() || r.chunked { fail Error.Protocol }
+        if std.text.ascii_lower_str(value) != "chunked" { fail Error.Unsupported }
+        r.chunked = true
+    } else if name == "content-encoding" {
+        if std.text.ascii_lower_str(value) != "identity" { fail Error.Unsupported }
+    } else if name == "content-range" {
+        r.content_range(value)?
+    } else if name == "connection" {
+        for entry in value.split(",") {
+            let part = std.text.ascii_lower_str(entry.trim().clone())
+            if !token(part) { fail Error.Protocol }
+            if part == "close" { r.close = true }
+            if part == "upgrade" { fail Error.Unsupported }
+        }
+    } else if name == "etag" {
+        if !r.tag.is_empty() || !(strong(value) || (value.starts_with("W/") && strong(value[2..]))) {
+            fail Error.Protocol
+        }
+        r.tag = value.clone()
+    } else if name == "retry-after" {
+        if !r.retry_after.is_empty() || value.is_empty() { fail Error.Protocol }
+        r.retry_after = value.clone()
+    }
+}
+
+// A response to an explicit Range can never silently become an append of
+// a full 200 body. Errors (including 416) remain visible to the caller.
+fn Response.expected(r: Response, want: Option<Interval>) -> Option<u64> fails { Error } {
+    if r.code != 206 {
+        if want.is_some() && r.code >= 200 && r.code < 300 { fail Error.WrongRange }
+        return .None
+    }
+    let .Some(requested) = want else { fail Error.WrongRange }
+    let .Some(sent) = r.span else { fail Error.WrongRange }
+    let total = sent.total ?? fail Error.WrongRange
+    let end = sent.last ?? fail Error.WrongRange
+    if !requested.valid() || requested.first != sent.first ||
+        (requested.last ?? (total - 1)) != end || (requested.total ?? total) != total ||
+        (!requested.tag.is_empty() && requested.tag != r.tag) { fail Error.WrongRange }
+    let length = end - sent.first + 1
+    if (r.length ?? length) != length { fail Error.WrongRange }
+    .Some(length)
+}

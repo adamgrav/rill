@@ -1,0 +1,124 @@
+namespace rill.tests
+
+fn feed(mut decoder: rill.Decoder, buf: [u8], mut out: std.bytes.Bytes) fails { rill.Error } {
+    let pos: u64 = 0
+    while pos < buf.len() {
+        let span = decoder.pull(buf[pos..])?
+        assert span.used > 0 && span.used <= buf.len() - pos
+        assert span.start + span.len <= span.used
+        if span.len > 0 {
+            assert decoder.started()
+            out.push_bytes(buf[pos+span.start..pos+span.start+span.len])
+        }
+        pos += span.used
+    }
+}
+
+fn splits(text: str, expected: str, code: u64, reusable: bool, want: Option<rill.Interval>) fails { rill.Error, std.Malformed } {
+    let input = std.bytes.of_str(text)
+    // All two-way cuts, then one-byte packets.
+    for cut in 0..=input.len()+1 {
+        let out = std.bytes.Bytes.new()
+        let decoder = rill.Decoder.new(want)
+        if cut > input.len() {
+            for i in 0..input.len() { feed(mut decoder, input[i..i+1], mut out)? }
+        } else {
+            feed(mut decoder, input[..cut], mut out)?
+            feed(mut decoder, input[cut..], mut out)?
+        }
+        if !decoder.done() { decoder.finish()? }
+        assert decoder.done() && decoder.received() == expected.len() && decoder.response().code == code
+        assert decoder.reusable() == reusable && out.to_str()? == expected
+        decoder.finish()?
+        assert !decoder.reusable()
+    }
+}
+
+fn decode(text: str, want: Option<rill.Interval>) fails { rill.Error } {
+    let decoder = rill.Decoder.new(want)
+    let out = std.bytes.Bytes.new()
+    feed(mut decoder, text, mut out)?
+    decoder.finish()?
+}
+
+test "GET emits bounded origin-form, identity coding and a typed validator" {
+    let want = rill.Interval { first: 3, last: .Some(9), total: .Some(11), tag: "\"v1\"" }
+    let bytes = rill.request("a.example", 443, "/file%20name?q=a&b=x", .Some(want))?
+    assert bytes.to_str()? == "GET /file%20name?q=a&b=x HTTP/1.1\r\nHost: a.example:443\r\nAccept: */*\r\nAccept-Encoding: identity\r\nRange: bytes=3-9\r\nIf-Range: \"v1\"\r\n\r\n"
+    for host in ["", "a\n.example", "-a", ".example", "a:b", "a..b", "u@h", "x/y", "h "] {
+        assert (try rill.request(host, 80, "/", .None)).is_err()
+    }
+    for path in ["", "http://host/x", "/the path", "//other", "/x#y", "/x\r\nZ: injected", "/%2", "/%%x", "/ä"] {
+        assert (try rill.request("a", 80, path, .None)).is_err()
+    }
+    assert (try rill.request("a", 0, "/", .None)).is_err()
+    let broken = rill.Interval { first: 8, tag: "\"x\"\r\nBad: y" }
+    assert (try rill.request("a", 1, "/", .Some(broken))).is_err()
+    assert (try rill.request("a", 1, "/", .Some(rill.Interval { first: 7, last: .Some(3) }))).is_err()
+}
+
+test "fixed-length and interim responses at every boundary" {
+    splits("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", "hello", 200, true, .None)?
+    splits("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nX: y\r\n\r\nHTTP/1.1 200 OK\r\ncOnTent-LENGTH:\t4 \r\nConnection: keep-alive, CLOSE\r\n\r\na\r\nb", "a\r\nb", 200, false, .None)?
+    splits("HTTP/1.1 204 No Content\r\n\r\n", "", 204, true, .None)?
+    splits("HTTP/1.1 304 Not Modified\r\nContent-Length: 99\r\n\r\n", "", 304, true, .None)?
+    splits("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", "", 200, true, .None)?
+}
+
+test "chunk extension, data CRLF, trailer and coalesced body at every boundary" {
+    splits("HTTP/1.1 200 OK\r\nTransfer-Encoding: ChUnKeD\r\nTrailer: Foo\r\n\r\n3;foo=bar\r\nabc\r\nA ; q = \";x\\\"\";end\r\n0123456789\r\n0\r\nFoo: note\r\n\r\n", "abc0123456789", 200, true, .None)?
+    splits("HTTP/1.1 429 Later\r\nTransfer-Encoding: chunked\r\nRetry-After: 64\r\n\r\n0\r\n\r\n", "", 429, true, .None)?
+    splits("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nraw", "raw", 200, false, .None)?
+}
+
+test "a ranged response validates before yielding the first payload byte" {
+    let request = rill.Interval { first: 3, total: .Some(7), tag: "\"x\"" }
+    let partial = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-6/7\r\nETag: \"x\"\r\n"
+    splits("${partial}Content-Length: 4\r\n\r\ntail", "tail", 206, true, .Some(request.clone()))?
+    splits("${partial}Transfer-Encoding: chunked\r\n\r\n4\r\ntail\r\n0\r\n\r\n", "tail", 206, true, .Some(request.clone()))?
+    splits("HTTP/1.1 416 Range\r\nContent-Range: bytes */3\r\nContent-Length: 0\r\n\r\n", "", 416, true, .Some(request.clone()))?
+    for msg in ["HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntail",
+        "${partial}Content-Length: 5\r\n\r\nwrong",
+        "HTTP/1.1 206 Range\r\nContent-Range: bytes 3-6/9\r\nETag: \"x\"\r\n\r\ntail",
+        "HTTP/1.1 206 Range\r\nContent-Range: bytes 4-6/7\r\nETag: \"x\"\r\n\r\nbad",
+        "HTTP/1.1 206 Range\r\nContent-Range: bytes 3-6/7\r\nETag: \"y\"\r\n\r\ntail"] {
+        let d = rill.Decoder.new(.Some(request.clone()))
+        assert (try d.pull(msg)).is_err() && !d.reusable() && d.received() == 0
+        assert (try d.pull("more")).is_err()
+    }
+    assert (try decode("${partial}\r\ntail", .None)).is_err()
+    assert (try decode("${partial}\r\nbad", .Some(request))).is_err()
+}
+
+test "reject ambiguous, oversized, truncated and unsupported replies" {
+    let chunk = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+    let fixed = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n"
+    for text in ["", "HTTP/1.1 200 OK\n\n", "HTTP/1.1 200 OK\r", "HTTP/1.0 200 OK\r\n\r\n",
+         "HTTP/1.1 101 Switching\r\n\r\n", "HTTP/1.1 612 Sorry\r\n\r\n", "HTTP/1.1 204 OK\r\nContent-Length: 1\r\n\r\n",
+         "HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551616\r\n\r\n",
+         "HTTP/1.1 200 OK\r\nContent-Length: +4\r\n\r\ntail", "HTTP/1.1 200 OK\r\nContent-Length: 4, 4\r\n\r\ntail",
+         "${fixed}Content-Length: 4\r\n\r\ntail", "${fixed}Transfer-Encoding: chunked\r\n\r\n", "${fixed}Content-Encoding: gzip\r\n\r\ntail",
+         "${fixed} Connection: close\r\n\r\ntail", "${fixed}X : test\r\n\r\ntail", "${fixed}X: a\nb\r\n\r\ntail",
+         "${fixed}\r\nend", "${fixed}\r\nextra", "${chunk}Content-Length: 0\r\n\r\n0\r\n\r\n",
+         "${chunk}Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "${chunk}\r\n-1\r\n", "${chunk}\r\n0x1\r\nx\r\n0\r\n\r\n",
+         "${chunk}\r\n10000000000000000\r\n", "${chunk}\r\n4\r\nte", "${chunk}\r\n2\r\nhi\n0\r\n\r\n", "${chunk}\r\n0\r\n",
+         "${chunk}\r\n0\r\nContent-Length: 1\r\n\r\n", "${chunk}\r\n0;f=\"oops\r\n\r\n", "${chunk}\r\n0;\r\n\r\n",
+         "${chunk}\r\n0\r\n\r\njunk"] {
+        assert (try decode(text, .None)).is_err()
+    }
+}
+
+test "truncation at every prefix, and memory caps independent of packet splits" {
+    let wire = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX: y\r\n\r\n"
+    for i in 0..wire.len() { assert (try decode(wire[..i], .None)).is_err() }
+    let line = "hi"
+    for _ in 0..13 { let more = line.clone(); line.push(more) }
+    assert (try decode("HTTP/1.1 200 OK\r\nX: $line\r\n\r\n", .None)).is_err()
+    let multi = "HTTP/1.1 200 OK\r\n"
+    for _ in 0..10 { multi.push("X: ${line[..4096]}\r\n") }
+    multi.push("\r\n")
+    assert (try decode(multi, .None)).is_err()
+    let interims = ""
+    for _ in 0..9 { interims.push("HTTP/1.1 100 Continue\r\n\r\n") }
+    assert (try decode("${interims}HTTP/1.1 204 No Content\r\n\r\n", .None)).is_err()
+}
