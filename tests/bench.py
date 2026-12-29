@@ -34,12 +34,16 @@ CASES = {
     "tls": (1, 1, 32*MIB, 0, False, True),
     "tls-reuse": (1, 16, MIB//4, 0, True, True),
     "tls-three": (3, 1, 16*MIB, 0, False, True),
+    "paced": (1, 1, 48*MIB, 0, False, False),
+    "paced-three": (3, 1, 16*MIB, 0, False, False),
+    "paced-tls": (1, 1, 48*MIB, 0, False, True),
+    "paced-tls-three": (3, 1, 16*MIB, 0, False, True),
     "large": (1, 1, 256*MIB, 0, False, False),
 }
 
 
 @contextlib.contextmanager
-def serve(size, latency, chunked, tls):
+def serve(size, latency, chunked, tls, rate=0):
     connections = Counter()
     failures = []
 
@@ -76,7 +80,13 @@ def serve(size, latency, chunked, tls):
             else:
                 self.send_header("Content-Length", str(size))
             self.end_headers()
-            for _ in range(size//len(BLOCK)):
+            start = time.monotonic()
+            for index in range(size//len(BLOCK)):
+                if rate and not (index % 4):
+                    target = start + (min(index+4, size//len(BLOCK)) * len(BLOCK))/rate
+                    delay = target - time.monotonic()
+                    if delay > 0:
+                        time.sleep(delay)
                 if chunked:
                     self.wfile.write(b"10000\r\n")
                 self.wfile.write(BLOCK)
@@ -123,9 +133,11 @@ def launch(binary, port, dest, count, ca, gate):
 
 def measure(tag, program, trial, ctx, ca, expected):
     lanes, repeats, size, delay, chunks, https = CASES[tag]
-    binary = {"curl": "control", "nix": "control-nix", "rill": "secure" if https else "plain"}[program]
+    binary = {"curl": "control", "nix": "control-nix", "blood": "control-blood", "rill": "secure" if https else "plain"}[program]
     gate = threading.Barrier(lanes)
-    with tempfile.TemporaryDirectory() as work, serve(size, delay, chunks, ctx if https else None) as (port, observed):
+    # Each paced connection gets an equal fixed share of 64 MiB/s.
+    rate = (64*MIB)/lanes if tag.startswith("paced") else 0
+    with tempfile.TemporaryDirectory() as work, serve(size, delay, chunks, ctx if https else None, rate) as (port, observed):
         files = [Path(work) / f"part-{i}" for i in range(lanes)]
         with concurrent.futures.ThreadPoolExecutor(max_workers=lanes) as pool:
             jobs = [pool.submit(launch, binary, port, f, repeats, ca if https else "-", gate) for f in files]
@@ -139,7 +151,7 @@ def measure(tag, program, trial, ctx, ca, expected):
     # to ordered flush. For simultaneous files report the whole group.
     wall = (max(r["finish"] for r in rows) - min(r["start"] for r in rows))/1e9
     result = dict(case=tag, program=program, trial=trial, files=lanes, connections=len(observed),
-                  requests=sum(observed.values()), bytes=size*repeats*lanes, wall_s=round(wall, 6),
+                  requests=sum(observed.values()), cap_mib_s=64 if rate else 0, bytes=size*repeats*lanes, wall_s=round(wall, 6),
                   mib_s=round(size*repeats*lanes/MIB/wall, 2),
                   first_ms=round(statistics.median(r["first_ms"] for r in rows), 3),
                   max_client_ms=round(max(r["elapsed_ns"] for r in rows)/1e6, 3),
@@ -154,6 +166,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--nix", action="store_true", help="also compare against the pinned libcurl build")
+    parser.add_argument("--blood", action="store_true", help="compare against the optional Blood reactor over loopback HTTP")
     parser.add_argument("--cases", nargs="+", choices=list(CASES), default=list(CASES))
     args = parser.parse_args()
     assert 1 <= args.rounds <= 40
@@ -161,6 +174,15 @@ def main():
     orders = (("rill", "curl", "nix"), ("nix", "curl", "rill"), ("curl", "nix", "rill"),
               ("rill", "nix", "curl"), ("nix", "rill", "curl"), ("curl", "rill", "nix")) if args.nix else (
               ("rill", "curl"), ("curl", "rill"))
+    if args.blood:
+        if any(CASES[tag][-1] for tag in args.cases):
+            parser.error("the optional Blood control is HTTP-only, select cleartext cases")
+        if args.nix:
+            # Four balanced orders, each immediate predecessor once.
+            orders = (("rill", "curl", "blood", "nix"), ("curl", "nix", "rill", "blood"),
+                      ("nix", "blood", "curl", "rill"), ("blood", "rill", "nix", "curl"))
+        else:
+            orders = (("rill", "blood"), ("blood", "rill"))
     with tempfile.TemporaryDirectory() as tmp:
         ctx, ca = fixture(tmp) if any(CASES[tag][-1] for tag in args.cases) else (None, "-")
         for tag in args.cases:

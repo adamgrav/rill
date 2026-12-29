@@ -41,6 +41,10 @@ controls:
         ldd .work/control
     fi
 
+# Optional upstream control uses Blood's own pinned packages, cleartext only.
+reactor:
+    python3 -B tests/build_reactor.py
+
 bench rounds="6": plain tls controls
     #!/usr/bin/env bash
     set -euo pipefail
