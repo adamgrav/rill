@@ -26,13 +26,15 @@ def counters(pid):
 
 
 @contextlib.contextmanager
-def child(binary, output, ca, count, idle, cancel):
+def child(binary, output, ca, count, idle, cancel, buffered=False):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.settimeout(8)
         listener.listen(2)
         port = listener.getsockname()[1]
         args = [binary, port, "/next", output, count, idle, 25000, cancel, "-", "localhost", ca]
+        if buffered:
+            args.append("buffered")
         with subprocess.Popen(list(map(str, args)), stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
             try:
@@ -47,13 +49,13 @@ def child(binary, output, ca, count, idle, cancel):
                 p.wait(timeout=5)
 
 
-def session(binary, tls=None, ca="-"):
+def session(binary, tls=None, ca="-", *, buffered=False):
     samples = []
     expected = hashlib.sha256()
     total = 0
     with tempfile.TemporaryDirectory() as tmp:
         output = Path(tmp) / "received"
-        with child(binary, output, ca, COUNT, 15000, 0) as (proc, conn), contextlib.ExitStack() as stack:
+        with child(binary, output, ca, COUNT, 15000, 0, buffered) as (proc, conn), contextlib.ExitStack() as stack:
             if tls:
                 conn = stack.enter_context(tls.wrap_socket(conn, server_side=True))
             stream = stack.enter_context(conn.makefile("rb"))
@@ -90,7 +92,7 @@ def session(binary, tls=None, ca="-"):
                 assert hashlib.file_digest(f, "sha256").digest() == expected.digest()
         rss, descriptors = zip(*samples)
         label = "TLS" if tls else "TCP"
-        print(label, "one connection", COUNT, "responses", total, "bytes", "RSS KiB / descriptors", samples)
+        print(label, "buffered" if buffered else "slices", "one connection", COUNT, "responses", total, "bytes", "RSS KiB / descriptors", samples)
         assert len(samples) == 9 and min(descriptors) > 0 and len(set(descriptors)) == 1
         # A guard against retaining prior bodies, not an allocator microbenchmark.
         assert max(rss) - min(rss) < 4096
@@ -114,8 +116,10 @@ def silent(binary, ca):
 
 if __name__ == "__main__":
     session(sys.argv[1])
+    session(sys.argv[1], buffered=True)
     if len(sys.argv) > 2:
         with tempfile.TemporaryDirectory() as tmp:
             context, root = fixture(tmp)
             silent(sys.argv[2], root)
             session(sys.argv[2], context, root)
+            session(sys.argv[2], context, root, buffered=True)

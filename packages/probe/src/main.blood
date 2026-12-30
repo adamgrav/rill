@@ -4,7 +4,8 @@ namespace probe
 // creation is exclusive. A real sink decides when to publish the bytes.
 pub fn run() needs { rill.net.Network, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { rill.Error } {
     let args = std.os.args()
-    if args.len() != 10 { fail rill.Error.BadRequest }
+    let buffered = args.len() == 11 && args[10] == "buffered"
+    if args.len() != 10 && !buffered { fail rill.Error.BadRequest }
     let port = std.num.parse_u64(args[0]) ?? fail rill.Error.BadRequest
     let count = std.num.parse_u64(args[3]) ?? fail rill.Error.BadRequest
     let idle = std.num.parse_u64(args[4]) ?? fail rill.Error.BadRequest
@@ -23,13 +24,14 @@ pub fn run() needs { rill.net.Network, std.sys.Env, std.sys.Fs, std.sys.Stdio } 
     let limits = rill.net.Limits { idle_ms: idle, total_ms: total, connect_ms: std.num.min(idle, 15000) }
     let dest = std.sys.Fs.open(args[2], .CreateNew) ?? fail rill.Error.Transfer
     defer std.sys.Fs.close_quiet(move dest)
-    if retry { recover(origin, limits, args[1], dest)?; return }
+    if retry { recover(origin, limits, args[1], dest, buffered)?; return }
     let begin = std.sys.Clock.now()
     let wait = stop * 1000000
     let c = rill.net.Client.connect(origin, limits, { => wait > 0 && std.sys.Clock.now() - begin >= wait })?
     defer rill.net.Client.close(move c)
     let first: u64 = 0
     let bytes: u64 = 0
+    let body = std.bytes.Bytes.new()
     for _ in 0..count {
         c.get(args[1], request, { => wait > 0 && std.sys.Clock.now() - begin >= wait })?
         let code = c.response().code
@@ -39,6 +41,15 @@ pub fn run() needs { rill.net.Network, std.sys.Env, std.sys.Fs, std.sys.Stdio } 
             fail rill.Error.Protocol
         }
         loop {
+            if buffered {
+                let n = c.read_into(mut body, { => wait > 0 && std.sys.Clock.now() - begin >= wait })?
+                assert n == body.len() && n < 262144
+                if n == 0 { break }
+                if first == 0 { first = std.sys.Clock.now() - begin }
+                bytes += n
+                std.sys.Fs.write_all(dest, body.view_of()) ?? fail rill.Error.Transfer
+                continue
+            }
             let data = c.read({ => wait > 0 && std.sys.Clock.now() - begin >= wait })?
             if data.is_empty() { break }
             if first == 0 { first = std.sys.Clock.now() - begin }

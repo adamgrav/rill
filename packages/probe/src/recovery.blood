@@ -9,7 +9,15 @@ struct Progress {
     first: u64 = 0
     received: u64 = 0
     size: u64 = 0
+    buffered: bool
     tag: str = ""
+}
+
+fn Progress.append(mut p: Progress, fd: std.os.Fd, data: [u8]) needs { std.sys.Fs, std.sys.Clock } fails { rill.Error } {
+    if data.is_empty() { return }
+    if p.first == 0 { p.first = std.sys.Clock.now() - p.start }
+    std.sys.Fs.write_all(fd, data) ?? fail rill.Error.State
+    p.received += data.len()
 }
 
 fn Progress.fetch(mut p: Progress, origin: rill.net.Origin, limits: rill.net.Limits, target: str,
@@ -26,19 +34,37 @@ fn Progress.fetch(mut p: Progress, origin: rill.net.Origin, limits: rill.net.Lim
         p.size = c.response().length ?? fail rill.Error.Protocol
         p.tag = c.response().tag.clone()
     } else if c.response().code != 206 { fail rill.Error.WrongRange }
-    loop {
-        let data = c.read({ => false })?
-        if data.is_empty() { break }
-        if p.first == 0 { p.first = std.sys.Clock.now() - p.start }
-        std.sys.Fs.write_all(fd, data) ?? fail rill.Error.State
-        p.received += data.len()
+    if p.buffered {
+        let output = std.bytes.Bytes.new()
+        loop {
+            match move (try c.read_into(mut output, { => false })) {
+                .Ok(n) => {
+                    if n == 0 { break }
+                    p.append(fd, output.view_of())?
+                }
+                .Err(reason) => {
+                    // The last group can end at the same time as the socket.
+                    // Keep the decoded prefix for a conditional suffix only.
+                    if reason == .Truncated || reason == .Transfer {
+                        p.append(fd, output.view_of())?
+                    }
+                    fail reason
+                }
+            }
+        }
+    } else {
+        loop {
+            let data = c.read({ => false })?
+            if data.is_empty() { break }
+            p.append(fd, data)?
+        }
     }
     if p.received != p.size { fail rill.Error.Truncated }
 }
 
-fn recover(origin: rill.net.Origin, limits: rill.net.Limits, target: str, fd: std.os.Fd)
+fn recover(origin: rill.net.Origin, limits: rill.net.Limits, target: str, fd: std.os.Fd, buffered: bool)
     needs { rill.net.Network, std.sys.Fs, std.sys.Stdio } fails { rill.Error } {
-    let p = Progress { start: std.sys.Clock.now() }
+    let p = Progress { start: std.sys.Clock.now(), buffered }
     let kept: u64 = 0
     match move (try p.fetch(origin, limits, target, fd)) {
         .Ok(_) => ()

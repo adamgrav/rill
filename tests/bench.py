@@ -5,6 +5,7 @@ import concurrent.futures
 import contextlib
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import itertools
 import json
 import os
 from pathlib import Path
@@ -106,11 +107,13 @@ def serve(size, latency, chunked, tls, rate=0):
     assert not failures, failures
 
 
-def launch(binary, port, dest, count, ca, gate):
+def launch(binary, port, dest, count, ca, gate, buffered=False):
     cmd = [".work/measure", f".work/{binary}", port, "/data", dest, count]
     if not binary.startswith("control"):
         cmd.extend([25000, 60000, 0, "-", "localhost"])
     cmd.append(ca)
+    if buffered:
+        cmd.append("buffered")
     gate.wait(timeout=10)
     start = time.monotonic_ns()
     with subprocess.Popen(list(map(str, cmd)), start_new_session=True, stdout=subprocess.PIPE,
@@ -133,14 +136,17 @@ def launch(binary, port, dest, count, ca, gate):
 
 def measure(tag, program, trial, ctx, ca, expected):
     lanes, repeats, size, delay, chunks, https = CASES[tag]
-    binary = {"curl": "control", "nix": "control-nix", "blood": "control-blood", "rill": "secure" if https else "plain"}[program]
+    reader = "secure" if https else "plain"
+    binary = {"curl": "control", "nix": "control-nix", "blood": "control-blood",
+              "rill": reader, "buffered": reader}[program]
     gate = threading.Barrier(lanes)
     # Each paced connection gets an equal fixed share of 64 MiB/s.
     rate = (64*MIB)/lanes if tag.startswith("paced") else 0
     with tempfile.TemporaryDirectory() as work, serve(size, delay, chunks, ctx if https else None, rate) as (port, observed):
         files = [Path(work) / f"part-{i}" for i in range(lanes)]
         with concurrent.futures.ThreadPoolExecutor(max_workers=lanes) as pool:
-            jobs = [pool.submit(launch, binary, port, f, repeats, ca if https else "-", gate) for f in files]
+            jobs = [pool.submit(launch, binary, port, f, repeats, ca if https else "-", gate, program == "buffered")
+                    for f in files]
             rows = [job.result() for job in jobs]
         assert list(observed.values()) == [repeats]*lanes, observed
         for row, output in zip(rows, files):
@@ -167,6 +173,7 @@ def main():
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--nix", action="store_true", help="also compare against the pinned libcurl build")
     parser.add_argument("--blood", action="store_true", help="compare against the optional Blood reactor over loopback HTTP")
+    parser.add_argument("--buffered", action="store_true", help="compare both Rill reads and one libcurl control")
     parser.add_argument("--cases", nargs="+", choices=list(CASES), default=list(CASES))
     args = parser.parse_args()
     assert 1 <= args.rounds <= 40
@@ -174,7 +181,12 @@ def main():
     orders = (("rill", "curl", "nix"), ("nix", "curl", "rill"), ("curl", "nix", "rill"),
               ("rill", "nix", "curl"), ("nix", "rill", "curl"), ("curl", "rill", "nix")) if args.nix else (
               ("rill", "curl"), ("curl", "rill"))
-    if args.blood:
+    if args.buffered:
+        if args.blood or args.rounds % 6:
+            parser.error("--buffered requires multiples of six rounds and no --blood")
+        control = "nix" if args.nix else "curl"
+        orders = list(itertools.permutations(("rill", "buffered", control)))
+    elif args.blood:
         if any(CASES[tag][-1] for tag in args.cases):
             parser.error("the optional Blood control is HTTP-only, select cleartext cases")
         if args.nix:

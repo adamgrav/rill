@@ -23,7 +23,7 @@ def read(paths):
             case, client, trial = row["case"], row["program"], row["trial"]
             lanes, count, size, _, _, tls = CASES[case]
             where = f"{path.name} line {number}"
-            if client not in ("rill", "curl", "nix", "blood") or (tls and client == "blood"):
+            if client not in ("rill", "curl", "nix", "blood", "buffered") or (tls and client == "blood"):
                 raise ValueError(f"{where} unexpected client")
             if (client, trial) in groups[case]:
                 raise ValueError(f"{where} repeated measurement")

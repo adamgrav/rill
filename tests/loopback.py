@@ -35,7 +35,7 @@ def fixture(directory, *, include_ip=False):
 
 
 @contextlib.contextmanager
-def serve(tls=None):
+def serve(tls=None, destination=None):
     seen = []
     failures = []
     stop = threading.Event()
@@ -66,6 +66,33 @@ def serve(tls=None):
             assert self.headers["Host"] == f"localhost:{self.server.server_port}"
             assert self.headers.get("Accept-Encoding") == "identity"
             seen.append((self.client_address[1], self.path))
+            if self.path in ("/steps", "/steps-chunked"):
+                # The origin cannot progress until the sink has consumed
+                # each tiny payload. A size-only batching policy deadlocks.
+                pieces = (b"A", b"tiny", b"tail", b"!")
+                chunks = self.path.endswith("-chunked")
+                if chunks:
+                    self.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                else:
+                    self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n")
+                pos = (len(seen) - 1) * 10
+                for index, piece in enumerate(pieces):
+                    if chunks:
+                        # End each burst halfway through a framing delimiter.
+                        self.wfile.write((b"\n" if index else b"") +
+                                         f"{len(piece):x}\r\n".encode() + piece + b"\r")
+                    else:
+                        self.wfile.write(piece)
+                    pos += len(piece)
+                    if index == len(pieces)-1:
+                        break
+                    until = time.monotonic() + 1
+                    while destination.stat().st_size != pos:
+                        assert time.monotonic() < until, ("payload blocked", self.path, pos)
+                        time.sleep(.002)
+                if chunks:
+                    self.wfile.write(b"\n0\r\n\r\n")
+                return
             if self.path == "/unsatisfied":
                 assert self.headers["Range"] == "bytes=17291-"
                 self.wfile.write(b"HTTP/1.1 416 Range\r\nContent-Range: bytes */3\r\nContent-Length: 0\r\n\r\n")
@@ -141,7 +168,7 @@ def serve(tls=None):
     assert not failures, failures
 
 
-def verify(binary, tls=None, ca="-"):
+def verify(binary, tls=None, ca="-", *, buffered=False):
     timings = {}
     count = 0
 
@@ -149,9 +176,11 @@ def verify(binary, tls=None, ca="-"):
              host="localhost", trust=ca, prior=0):
         nonlocal count
         count += 1
-        with tempfile.TemporaryDirectory() as work, serve(tls) as (port, seen):
+        with tempfile.TemporaryDirectory() as work, serve(tls, Path(work) / "download") as (port, seen):
             out = Path(work) / "download"
             args = [binary, port, target, out, repeat, idle, total, cancel, offset, host, trust]
+            if buffered:
+                args.append("buffered")
             started = time.monotonic()
             p = subprocess.run(list(map(str, args)), capture_output=True, timeout=6)
             ms = (time.monotonic() - started) * 1000
@@ -183,6 +212,8 @@ def verify(binary, tls=None, ca="-"):
     case("/none", b"", 3)
     case("/chunk", repeat=8)
     case("/fragment", b"ok")
+    case("/steps", b"Atinytail!", 3)
+    case("/steps-chunked", b"Atinytail!", 3)
     case("/range", DATA[17291:], repeat=2, offset=17291)
     case("/range-shift", error="range", offset=17291)
     case("/range-tag", error="range", offset=17291)
@@ -205,11 +236,14 @@ def verify(binary, tls=None, ca="-"):
         case("/closed")
         # A plain-only build must not send a cleartext request if asked for TLS.
         case("/file", trust="should-reject", error="trust")
-    print(("TLS" if tls else "TCP"), count, "passed, total process ms", timings, flush=True)
+    print(("TLS" if tls else "TCP"), "buffered" if buffered else "slices", count, "passed, total process ms", timings, flush=True)
 
 
 if __name__ == "__main__":
-    verify(sys.argv[1])
+    for buffered in (False, True):
+        verify(sys.argv[1], buffered=buffered)
     if len(sys.argv) > 2:
         with tempfile.TemporaryDirectory() as tmp:
-            verify(sys.argv[2], *fixture(tmp))
+            session = fixture(tmp)
+            for buffered in (False, True):
+                verify(sys.argv[2], *session, buffered=buffered)

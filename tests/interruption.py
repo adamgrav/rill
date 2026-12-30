@@ -124,13 +124,16 @@ def probe(binary, port, dest, ca):
     return [binary, str(port), "/data", dest, "1", "2000", "8000", "0", "recover", "localhost", ca]
 
 
-def test(binary, ctx=None, ca="-"):
+def test(binary, ctx=None, ca="-", *, buffered=False):
     cut = MIB + 23017
     data = content(2*MIB+93)
     for mode in ["normal", "missing", "weak", "shifted", "version", "replaced", "repeat"]:
         with tempfile.TemporaryDirectory() as work, serve(ctx, data, cut, mode=mode) as (port, seen):
             out = Path(work) / "prefix"
-            run = subprocess.run(probe(binary, port, out, ca), timeout=12, capture_output=True)
+            command = probe(binary, port, out, ca)
+            if buffered:
+                command.append("buffered")
+            run = subprocess.run(command, timeout=12, capture_output=True)
             saved = out.read_bytes()
         assert (0, cut) in seen, seen
         if mode == "normal":
@@ -145,11 +148,14 @@ def test(binary, ctx=None, ca="-"):
                 assert len(seen) == 2 and saved == data[:-73]
             else:
                 assert len(seen) == 1 and saved == data[:cut]
-    print(("TLS" if ctx else "TCP"), "7 interrupted downloads passed, including weak and changed ETags")
+    print(("TLS" if ctx else "TCP"), "buffered" if buffered else "slices", "7 interrupted downloads passed, including weak and changed ETags")
 
 
 if __name__ == "__main__":
-    test(sys.argv[1])
+    for buffered in (False, True):
+        test(sys.argv[1], buffered=buffered)
     if len(sys.argv) > 2:
         with tempfile.TemporaryDirectory() as tmp:
-            test(sys.argv[2], *fixture(tmp))
+            session = fixture(tmp)
+            for buffered in (False, True):
+                test(sys.argv[2], *session, buffered=buffered)

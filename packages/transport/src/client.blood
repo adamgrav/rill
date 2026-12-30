@@ -148,8 +148,10 @@ fn Client.send_request(mut c: Client, bytes: std.bytes.Bytes, stop: () -> bool) 
     }
 }
 
-fn Client.refill(mut c: Client, stop: () -> bool) needs { Network } fails { rill.Error } {
-    if c.at < c.end { return }
+// A false result means the transport needs to wait. Never pass an
+// idle nonblocking socket to the HTTP decoder as end of input.
+fn Client.refill(mut c: Client, stop: () -> bool, wait: bool) -> bool needs { Network } fails { rill.Error } {
+    if c.at < c.end { return true }
     c.at = 0
     c.end = 0
     loop {
@@ -161,6 +163,7 @@ fn Client.refill(mut c: Client, stop: () -> bool) needs { Network } fails { rill
                 .Err(issue) => {
                     if issue.kind.is_interrupted() { continue }
                     if issue.kind != .WouldBlock { fail rill.Error.Transfer }
+                    if !wait { return false }
                     c.wait(false, stop)?
                     continue
                 }
@@ -168,12 +171,16 @@ fn Client.refill(mut c: Client, stop: () -> bool) needs { Network } fails { rill
         } else {
             c.buffer.resize(WINDOW, 0)
             let code = Tls.read(c.tls, mut c.buffer.slice_mut(0, WINDOW))
-            if code < 0 { c.progress(code, stop)?; continue }
+            if code < 0 {
+                if !wait && (code == WANT_READ || code == WANT_WRITE) { return false }
+                c.progress(code, stop)?
+                continue
+            }
             c.end = code.to_u64()
         }
         if c.end == 0 { c.decoder.finish()? }
         c.last = std.sys.Clock.now()
-        return
+        return true
     }
 }
 
@@ -195,24 +202,45 @@ pub fn Client.get(mut c: Client, target: str, range: Option<rill.Interval>, stop
     c.decoder = rill.Decoder.new(range)
     c.send_request(tx, stop)?
     while !c.decoder.started() {
-        c.refill(stop)?
+        let _ = c.refill(stop, true)?
         c.at += c.decoder.headers(c.buffer.view_range(c.at, c.end))?
     }
 }
 
-/// A borrowed payload slice valid until the next operation on the client.
-/// An empty slice means a complete body. Truncation always fails.
-pub fn Client.read(mut c: Client, stop: () -> bool) -> [u8] from { c } needs { Network } fails { rill.Error } {
+fn Client.next_piece(mut c: Client, stop: () -> bool, wait: bool) -> [u8] from { c } needs { Network } fails { rill.Error } {
     errdefer { c.failed = true }
     if c.fresh || c.failed { fail rill.Error.State }
     while !c.decoder.done() {
         let _ = c.remaining(stop)?
-        c.refill(stop)?
-        if c.decoder.done() { break }
+        if !c.refill(stop, wait)? || c.decoder.done() { break }
         let piece = c.decoder.pull(c.buffer.view_range(c.at, c.end))?
         let begin = c.at + piece.start
         c.at += piece.used
         if piece.len > 0 { return c.buffer.view_range(begin, begin + piece.len) }
     }
     c.buffer.view_range(0, 0)
+}
+
+/// A borrowed payload slice valid until the next operation on the client.
+/// An empty slice means a complete body. Truncation always fails.
+pub fn Client.read(mut c: Client, stop: () -> bool) -> [u8] from { c } needs { Network } fails { rill.Error } {
+    c.next_piece(stop, true)?
+}
+
+/// Replace output with immediately available body bytes. Wait for the first
+/// slice only. Return zero only after the body completes. Each call consumes
+/// at most 64 slices and returns less than 256 KiB. Reuse output across calls.
+///
+/// On failure, output can still contain an unverified prefix from this call.
+/// Discard the connection. Only retain bytes if the caller independently
+/// checks the representation and verifies the completed file before use.
+pub fn Client.read_into(mut c: Client, mut output: std.bytes.Bytes, stop: () -> bool) -> u64 needs { Network } fails { rill.Error } {
+    output.clear()
+    for _ in 0..64 {
+        let data = c.next_piece(stop, output.len() == 0)?
+        if data.is_empty() { break }
+        output.push_bytes(data)
+        if output.len() >= WINDOW { break }
+    }
+    output.len()
 }
