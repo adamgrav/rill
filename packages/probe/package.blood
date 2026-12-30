@@ -2,7 +2,6 @@ Package {
     name: "probe"
     version: "0.0.1"
     src: "src"
-    entry: "probe.main"
     caps: [.Fs, .Env, .Stdio, .Net, .Clock]
     deps: [Dep { name: "rill" }, Dep { name: "rill.net", caps: [.Net, .Clock] }]
 }

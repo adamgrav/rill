@@ -1,0 +1,11 @@
+Package {
+    name: "probe_plain"
+    version: "0.0.1"
+    src: "src"
+    entry: "probe_plain.main"
+    caps: [.Net, .Clock, .Stdio, .Env, .Fs]
+    deps: [
+        Dep { name: "rill.net", caps: [.Net, .Clock] }
+        Dep { name: "probe", caps: [.Net, .Clock, .Stdio, .Env, .Fs] }
+    ]
+}

@@ -2,11 +2,11 @@
 
 A small, experimental HTTP/1.1 download client in Blood. Open a connection, ask for a byte range, inspect the response, and pull a slice only when the sink is ready.
 
-This is a local research project. The question is whether a small client can make streaming, cancellation and resumption cheap and predictable enough to justify maintaining a second implementation alongside [Blood’s HTTP package](https://github.com/anomalyco/blood/blob/v0.0.25/pkg/http/README.md).
+This is a local research project. The question is whether a small client can make streaming, cancellation and resumption cheap and predictable enough to justify maintaining a second implementation alongside [Blood’s HTTP package](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/http/README.md).
 
 ## Try it locally
 
-The workspace pins Blood 0.0.25 for Apple Silicon macOS and x86-64 Linux. The first Nix invocation needs access to its inputs. Once cached, the normal tests run entirely on loopback with generated files and temporary certificates.
+The workspace pins Blood 0.0.28 for Apple Silicon macOS and x86-64 Linux. The first Nix invocation needs access to its inputs. Once cached, the normal tests run entirely on loopback with generated files and temporary certificates.
 
 ```sh
 nix develop .#core -c just test-core

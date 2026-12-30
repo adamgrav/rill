@@ -8,7 +8,8 @@ plain:
     blood lint packages/transport
     blood lint packages/probe
     blood test packages/rill
-    blood build probe.main --release -o .work/plain
+    blood lint packages/probe_plain
+    blood build probe_plain.main --release -o .work/plain
 
 consumer:
     python3 -B tests/consumer.py
