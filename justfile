@@ -30,6 +30,10 @@ test: plain tls consumer
     python3 -Bu tests/loopback.py .work/plain .work/secure
     python3 -Bu tests/interruption.py .work/plain .work/secure
 
+# Read RSS and descriptor counts for just the local probe process.
+test-lifetime: plain tls
+    python3 -Bu tests/lifetime.py .work/plain .work/secure
+
 # TLS + development headers for the matched curl control are in .#bench.
 controls:
     #!/usr/bin/env bash
