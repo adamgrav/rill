@@ -23,7 +23,13 @@ def main():
             answer = subprocess.check_output(["./example", str(port)], cwd=app, timeout=8)
         assert answer == f"{len(DATA)*2}\n".encode(), answer
         assert [x[1] for x in seen] == ["/file", "/chunk"] and seen[0][0] == seen[1][0], seen
-    print("Independent consumer passed, two endpoints over one connection")
+        with serve() as (port, seen):
+            answer = subprocess.check_output(["./example", str(port), "--pooled"], cwd=app, timeout=8)
+        assert answer == f"{len(DATA)*3}\n".encode(), answer
+        assert len(seen) == 3 and sorted(path for _, path in seen[:2]) == ["/chunk", "/file"], seen
+        assert seen[0][0] != seen[1][0] and seen[2][1] == "/file", seen
+        assert seen[2][0] in {seen[0][0], seen[1][0]}, seen
+    print("Independent consumer passed, two GETs on a client and three in a two-socket pool")
 
 
 if __name__ == "__main__":

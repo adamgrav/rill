@@ -124,3 +124,30 @@ just test test-lifetime controls
 python3 -Bu tests/bench.py --nix --buffered --rounds 6 --cases fixed chunked three tls tls-three tls-reuse paced-tls paced-tls-three > .work/readers.jsonl
 python3 -B tests/results.py --expect 144 .work/readers.jsonl > .work/readers.csv
 ```
+
+## Three active files in one process
+
+The earlier `three` cases launched three independent processes. At `f332f05`, [an additional reader](packages/probe/src/waves.blood) used a single pool with three sockets to a single origin. Each file received eight 512 KiB responses, 12 MiB across all three files. The server varied bytes by file and request number. The harness required exactly three sockets and validated all 24 paths and three SHA-256 digests after each run. Each program ran once in every possible order per cell. All 144 runs per host passed.
+
+These are **median milliseconds**, from opening the network pool through the last ordered file flush. Destination setup precedes this timer. Whole-process throughput in the CSV includes startup. The `get` reader waits for each response header before it sends the next request. The `start` reader sends all three requests first. Both read in turns using `read_into`. The control uses [libcurl multi](tests/multi.c) with the pinned TLS stack.
+
+| Host | HTTPS condition | Wait each | Send all | libcurl multi |
+| --- | --- | ---: | ---: | ---: |
+| Mac | Local | 23.48 | 21.77 | 24.70 |
+| Mac | 25 ms before each header | 802.01 | 306.44 | 300.10 |
+| Mac | 16 MiB/s per socket | 285.09 | 288.23 | 282.16 |
+| Mac | One late body | 364.96 | 363.18 | 362.78 |
+| Linux VM | Local | 58.00 | 56.83 | 56.09 |
+| Linux VM | 25 ms before each header | 689.30 | 273.72 | 271.85 |
+| Linux VM | 16 MiB/s per socket | 310.19 | 310.39 | 310.74 |
+| Linux VM | One late body | 348.90 | 351.52 | 344.11 |
+
+With delayed headers, the median time between the first and last GET arriving at the server in a warm group fell from 65.10 to 0.18 ms on the Mac and from 51.71 to 0.25 ms on Linux. That is the useful result. At a fixed delivery cap, neither reader improved overall throughput. The late-body condition delayed one response by 35 ms and paced the other two. Whole-batch time does not measure how quickly either of the faster files can make progress individually.
+
+From the benchmark shell on either platform, run the following. The output also covers plain HTTP and includes CPU time, memory, first payload and arrival times for each group.
+
+```sh
+just plain tls controls
+python3 -Bu tests/pool_bench.py > .work/pool.jsonl
+python3 -B tests/pool_results.py .work/pool.jsonl > .work/pool.csv
+```

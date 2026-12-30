@@ -19,11 +19,44 @@ fn payload(port: u16) -> u64 needs { rill.net.Network } fails { rill.Error } {
     count
 }
 
+// Send two requests before waiting for a response. Finish each response
+// and reuse one of the returned sockets for a third request.
+fn pooled(port: u16) -> u64 needs { rill.net.Network } fails { rill.Error } {
+    let source = rill.net.Origin { ip: "127.0.0.1", host: "localhost", port }
+    let pool = rill.net.Pool.new(move source, rill.net.Limits {}, 2, 15000)?
+    defer rill.net.Pool.close(move pool)
+    let one = pool.start("/file", .None, { => false })?
+    let two = pool.start("/chunk", .None, { => false })?
+    let count: u64 = 0
+    for id in [one, two] {
+        let reply = pool.headers(id, { => false })?
+        if reply.code != 200 { fail rill.Error.Protocol }
+        loop {
+            let bytes = pool.read(id, { => false })?
+            if bytes.is_empty() { break }
+            count += bytes.len()
+        }
+        let _ = pool.release(id)?
+    }
+    let third = pool.get("/file", .None, { => false })?
+    if pool.response(third)?.code != 200 { fail rill.Error.Protocol }
+    let output = std.bytes.Bytes.new()
+    loop {
+        let n = pool.read_into(third, mut output, { => false })?
+        if n == 0 { break }
+        count += n
+    }
+    let _ = pool.release(third)?
+    count
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, rill.net.Tls.Unavailable } {
         let port = std.num.parse_u64(std.sys.Env.arg(0) ?? return 2) ?? return 2
         if port == 0 || port > 65535 { return 2 }
-        let bytes = payload(port.to_u16()) ?? return 1
+        let bytes = if (std.sys.Env.arg(1) ?? "") == "--pooled" {
+            pooled(port.to_u16()) ?? return 1
+        } else { payload(port.to_u16()) ?? return 1 }
         std.sys.Stdio.write_out("$bytes\n") ?? return 3
         0
     }

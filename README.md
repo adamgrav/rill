@@ -14,7 +14,7 @@ nix develop -c just test
 nix develop -c just test-lifetime
 ```
 
-[Count](examples/count/src/main.blood) is a complete caller. `just consumer` builds it in a fresh workspace with only the two Blood packages, then serves two requests on one connection. It prints the total payload size. [The recovery example](packages/probe/src/recovery.blood) demonstrates a single, conditional suffix request after an interrupted transfer.
+[Count](examples/count/src/main.blood) is a complete caller. `just consumer` builds it in a fresh workspace with only the two Blood packages, then checks a single connection and a pool of two. It prints the total payload size. [The recovery example](packages/probe/src/recovery.blood) demonstrates a single, conditional suffix request after an interrupted transfer.
 
 ## A pull loop
 
@@ -39,6 +39,22 @@ fn payload(port: u16) -> u64 needs { rill.net.Network } fails { rill.Error } {
 
 The example provides `std.sys.Host` and `rill.net.Tls.Unavailable`. For HTTPS use [the TLS example](packages/probe_tls/src/main.blood), supply a trusted CA file where needed, and set `secure: true`. The app chooses an IP address and an authority separately. The authority supplies the Host header and the TLS peer identity. There is no implicit DNS or redirect.
 
+## Multiple downloads
+
+[Pool](packages/transport/src/pool.blood) keeps **1–16 active and idle connections in total** to a single immutable origin. Open a different pool for a different destination, TLS setup or network path. The caller owns the pool and chooses the order in which to service responses. Close it on exit. The [count example](examples/count/src/main.blood) starts two requests and uses one of the returned sockets for a third.
+
+```blood
+let pool = rill.net.Pool.new(move source, rill.net.Limits {}, 2, 15000)?
+defer rill.net.Pool.close(move pool)
+let one = pool.start("/file", .None, { => false })?
+let two = pool.start("/chunk", .None, { => false })?
+```
+
+* `start` opens a socket when needed, completes any TLS handshake and sends the request. It returns an `Exchange` before waiting for a response. These setup steps are sequential. `headers(id, stop)` waits for the final header. `get` combines both steps. If setup or `get` fails there is no handle to release.
+* Check each response before saving. `read` and `read_into` take the handle first. Consume borrowed slices before any other operation on the pool.
+* Use a handle only on the pool that issued it. After a successful `start` or `get`, call `release(id)` exactly once, even on failure, or close the entire pool. A fully consumed healthy socket returns to the idle list. Releasing early or after failure closes it. A full pool and an expired handle return `State`.
+* The last argument to `new` is the maximum idle age in milliseconds, between 1 and 600,000. Checkout prunes stale connections. Call `prune` to do so earlier. No background timer, automatic retry or unbounded wait for pool capacity.
+
 ## Contracts
 
 | Package | Responsibility |
@@ -57,6 +73,6 @@ The example provides `std.sys.Host` and `rill.net.Tls.Unavailable`. For HTTPS us
 
 ## Scope
 
-GET only. ASCII DNS names and IPv4 literals for the authority, origin-form request targets, identity coding, one outstanding request per client, one contiguous range. No cookies, authentication, POST, proxies, HTTP/2 or HTTP/3, pooled scheduling, durable journal, redirects, file publication, or automatic conversion of date-valued waits. There has been no public interoperability campaign or independent release review.
+GET only. ASCII DNS names and IPv4 literals for the authority, origin-form request targets, identity coding, one outstanding request per client, one contiguous range. No cookies, authentication, POST, proxies, HTTP/2 or HTTP/3, background scheduling, durable journal, redirects, file publication, or automatic conversion of date-valued waits. There has been no public interoperability campaign or independent release review.
 
 [Measurements and reproduction](MEASUREMENTS.md) include all workload medians, negative results, and what the tests leave open. Keep the existing application transport while these gaps remain.
