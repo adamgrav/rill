@@ -1,0 +1,167 @@
+namespace probe
+
+// A caller that keeps several HTTP responses alive at once. The server
+// withholds the first body until another connection requests the range.
+priv fn check_pool(ok: bool) fails { rill.Error } {
+    if !ok { fail rill.Error.Protocol }
+}
+
+priv fn accept(mut pool: rill.net.Pool, id: rill.net.Exchange, expected: str, buffered: bool, keep: bool) needs { rill.net.Network } fails { rill.Error } {
+    let buf = std.bytes.Bytes.new()
+    let content = std.bytes.Bytes.new()
+    loop {
+        if buffered {
+            let n = pool.read_into(id, mut buf, { => false })?
+            if n == 0 { break }
+            content.push_bytes(buf.view_of())
+        } else {
+            let block = pool.read(id, { => false })?
+            if block.is_empty() { break }
+            content.push_bytes(block)
+        }
+        check_pool(content.len() <= expected.len())?
+    }
+    check_pool((content.to_str() ?? "") == expected)?
+    check_pool(pool.release(id)? == keep)?
+}
+
+priv fn overlapping(mut pool: rill.net.Pool) needs { rill.net.Network } fails { rill.Error } {
+    let one = pool.get("/hold", .None, { => false })?
+    let two = pool.get("/chunk", .None, { => false })?
+    check_pool(pool.active() == 2 && pool.connections() == 2)?
+    check_pool(pool.response(one)?.code == 200 && pool.response(two)?.chunked)?
+    check_pool((try pool.get("/overflow", .None, { => false })) is .Err(.State))?
+    accept(mut pool, two, "second", true, true)?
+    check_pool(pool.active() == 1 && pool.connections() == 2)?
+    check_pool((try pool.get("/canceled", .None, { => true })) is .Err(.Canceled))?
+    let interval = rill.Interval { first: 3, last: .Some(7), total: .Some(10), tag: "\"one\"" }
+    let three = pool.get("/range", .Some(interval), { => false })?
+    check_pool(two != three && pool.response(three)?.code == 206)?
+    check_pool((try pool.release(two)) is .Err(.State))?
+    check_pool((try pool.response(two)) is .Err(.State))?
+    check_pool((try pool.read(two, { => false })) is .Err(.State))?
+    let stale = std.bytes.Bytes.zeroed(12)
+    check_pool((try pool.read_into(two, mut stale, { => false })) is .Err(.State))?
+    check_pool(stale.is_empty())?
+    accept(mut pool, one, "first", false, true)?
+    accept(mut pool, three, "34567", true, true)?
+    check_pool(pool.active() == 0 && pool.connections() == 2)?
+}
+
+priv fn failure(mut pool: rill.net.Pool, name: str) needs { rill.net.Network } fails { rill.Error } {
+    let first = pool.get("/$name", .None, { => false })?
+    // Give the healthy socket its own, later idle deadline.
+    if name == "timeout" { std.sys.Clock.sleep(std.time.Duration { ns: 120000000 }) }
+    let unaffected = pool.get("/ok", .None, { => false })?
+    if name == "timeout" || name == "cancel" {
+        let start = std.sys.Clock.now()
+        let canceled = name == "cancel"
+        let buffer = std.bytes.Bytes.new()
+        let result = try pool.read_into(first, mut buffer, { => canceled && std.sys.Clock.now() - start >= 90000000 })
+        if canceled { check_pool(result is .Err(.Canceled))? }
+        else { check_pool(result is .Err(.Timeout))? }
+        check_pool(buffer.len() == 0)?
+    } else if name == "truncated" {
+        let buffer = std.bytes.Bytes.new()
+        let result = try pool.read_into(first, mut buffer, { => false })
+        let final = if result is .Ok(_) { try pool.read_into(first, mut buffer, { => false }) } else { result }
+        check_pool(final is .Err(.Transfer) || final is .Err(.Truncated))?
+    } else if name == "refusal" {
+        check_pool(pool.response(first)?.code == 503 && pool.response(first)?.retry_after == "70")?
+    } else {
+        check_pool(name == "undrained")?
+    }
+    check_pool(!pool.release(first)?)?
+    check_pool(pool.connections() == 1 && pool.active() == 1)?
+    // The second response moved inside the pool when the first socket
+    // closed. Its handle must still denote the same response.
+    accept(mut pool, unaffected, "ok", false, true)?
+    let reused = pool.get("/last", .None, { => false })?
+    accept(mut pool, reused, "last", true, true)?
+}
+
+priv fn expire(mut pool: rill.net.Pool) needs { rill.net.Network } fails { rill.Error } {
+    let first = pool.get("/keep", .None, { => false })?
+    let idle = pool.get("/ok", .None, { => false })?
+    accept(mut pool, idle, "ok", true, true)?
+    std.sys.Clock.sleep(std.time.Duration { ns: 130000000 })
+    pool.prune()
+    check_pool(pool.connections() == 1 && pool.active() == 1)?
+    let second = pool.get("/next", .None, { => false })?
+    accept(mut pool, second, "next", false, true)?
+    accept(mut pool, first, "first", true, true)?
+    std.sys.Clock.sleep(std.time.Duration { ns: 130000000 })
+    let last = pool.get("/last", .None, { => false })?
+    check_pool(pool.connections() == 1)?
+    accept(mut pool, last, "last", true, true)?
+}
+
+priv fn rejected(mut pool: rill.net.Pool, stale: bool) needs { rill.net.Network } fails { rill.Error } {
+    let first = pool.get(if stale { "/stale" } else { "/ok" }, .None, { => false })?
+    accept(mut pool, first, "ok", false, true)?
+    if stale {
+        std.sys.Clock.sleep(std.time.Duration { ns: 85000000 })
+        check_pool((try pool.get("/no-replay", .None, { => false })) is .Err(_))?
+    } else {
+        let interval = rill.Interval { first: 3, last: .Some(7), total: .Some(10), tag: "\"one\"" }
+        check_pool((try pool.get("/wrong", .Some(interval), { => false })) is .Err(.WrongRange))?
+    }
+    check_pool(pool.connections() == 0 && pool.active() == 0)?
+    let last = pool.get("/last", .None, { => false })?
+    accept(mut pool, last, "last", true, true)?
+}
+
+priv fn churn(mut pool: rill.net.Pool) needs { rill.net.Network } fails { rill.Error } {
+    for round in 0..1024 {
+        let first = pool.get("/ok", .None, { => false })?
+        let replace = round % 16 == 15
+        let middle = pool.get(if replace { "/close" } else { "/ok" }, .None, { => false })?
+        let last = pool.get("/last", .None, { => false })?
+        check_pool(pool.connections() == 3 && pool.active() == 3)?
+        accept(mut pool, middle, "ok", true, !replace)?
+        accept(mut pool, first, "ok", false, true)?
+        accept(mut pool, last, "last", false, true)?
+        check_pool(pool.active() == 0 && pool.connections() == (if replace { 2 } else { 3 }))?
+    }
+}
+
+priv fn invalid_limit(capacity: u64, age: u64) needs { rill.net.Network } fails { rill.Error } {
+    let source = rill.net.Origin { ip: "127.0.0.1", host: "localhost", port: 1 }
+    match move (try rill.net.Pool.new(move source, rill.net.Limits {}, capacity, age)) {
+        .Err(.BadRequest) => ()
+        .Err(_) => fail rill.Error.Protocol
+        .Ok(pool) => { rill.net.Pool.close(move pool); fail rill.Error.Protocol }
+    }
+}
+
+fn pooled(args: [str]) needs { rill.net.Network, std.sys.Stdio } fails { rill.Error } {
+    if args.len() != 4 { fail rill.Error.BadRequest }
+    let port = std.num.parse_u64(args[1]) ?? fail rill.Error.BadRequest
+    if port == 0 || port > 65535 { fail rill.Error.BadRequest }
+    let name = args[3]
+    let secure = args[2] != "-"
+    let origin = rill.net.Origin { ip: "127.0.0.1", host: "localhost", port: port.to_u16(),
+        secure, ca_file: if secure { args[2].clone() } else { "" } }
+    let limits = rill.net.Limits { idle_ms: if name == "timeout" { 275 } else { 4000 } }
+    let age: u64 = if name == "expire" { 60 } else { 20000 }
+    let capacity: u64 = if name == "churn" { 3 } else { 2 }
+    let pool = rill.net.Pool.new(move origin, limits, capacity, age)?
+    defer rill.net.Pool.close(move pool)
+    check_pool(pool.connections() == 0 && pool.active() == 0)?
+    if name == "overlap" {
+        invalid_limit(0, 100)?
+        invalid_limit(17, 100)?
+        invalid_limit(2, 0)?
+        invalid_limit(2, 600001)?
+        overlapping(mut pool)?
+    }
+    else if name == "expire" { expire(mut pool)? }
+    else if name == "wrong" || name == "stale" { rejected(mut pool, name == "stale")? }
+    else if name == "churn" { churn(mut pool)? }
+    else if name == "close" {
+        let _ = pool.get("/open", .None, { => false })?
+        let _ = pool.get("/open", .None, { => false })?
+    } else { failure(mut pool, name)? }
+    if name != "close" { check_pool(pool.active() == 0)? }
+    std.sys.Stdio.write_out("ok $name\n") ?? fail rill.Error.Transfer
+}

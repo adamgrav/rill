@@ -86,10 +86,14 @@ fn Client.progress(mut c: Client, code: i32, stop: () -> bool) needs { std.sys.P
     c.wait(code == WANT_WRITE, stop)?
 }
 
-pub fn Client.connect(origin: Origin, limits: Limits, stop: () -> bool) -> Client needs { Network } fails { rill.Error } {
+fn Origin.endpoint(origin: Origin, limits: Limits) -> std.sys.SocketAddr fails { rill.Error } {
     if !limits.valid() || origin.port == 0 || !rill.valid_host(origin.host) ||
         (!origin.secure && !origin.ca_file.is_empty()) { fail rill.Error.BadRequest }
-    let addr = std.sys.SocketAddr.parse_ip(origin.ip, origin.port) ?? fail rill.Error.BadRequest
+    std.sys.SocketAddr.parse_ip(origin.ip, origin.port) ?? fail rill.Error.BadRequest
+}
+
+pub fn Client.connect(origin: Origin, limits: Limits, stop: () -> bool) -> Client needs { Network } fails { rill.Error } {
+    let addr = origin.endpoint(limits)?
     if stop() { fail rill.Error.Canceled }
     let now = std.sys.Clock.now()
     let opening = std.sys.Net.connect_start(addr) ?? fail rill.Error.Connect

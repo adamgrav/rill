@@ -1,0 +1,143 @@
+namespace rill.net
+
+/// A handle to one response. Valid only on the originating pool and
+/// only until release. A reused socket always gets a different handle.
+@derive(Copy, Eq)
+pub struct Exchange { priv serial: u64 }
+
+linear struct Entry {
+    client: Client
+    serial: u64 = 0
+    returned: u64 = 0
+}
+
+priv fn Entry.close(move e: Entry) needs { std.sys.Net, std.sys.Poll, Tls } {
+    let Entry { client, .. } = move e
+    Client.close(move client)
+}
+
+/// A single owner, one immutable origin, no implicit retries. The bound
+/// includes idle and active connections together. Each live socket still
+/// uses its own poller and has at most one HTTP exchange in flight.
+pub linear struct Pool {
+    priv origin: Origin
+    priv limits: Limits
+    priv capacity: u64
+    priv idle_ns: u64
+    priv sequence: u64 = 0
+    priv entries: Vec<Entry>
+}
+
+/// Sockets are opened lazily. Close the pool to change the destination,
+/// TLS settings or resolution, or to discard all outstanding responses.
+pub fn Pool.new(move origin: Origin, limits: Limits, capacity: u64, keep_ms: u64) -> Pool fails { rill.Error } {
+    if capacity == 0 || capacity > 16 || keep_ms == 0 || keep_ms > 600000 { fail rill.Error.BadRequest }
+    let _ = origin.endpoint(limits)?
+    Pool { origin: move origin, limits, capacity, idle_ns: keep_ms * 1000000, entries: Vec.new_linear<Entry>() }
+}
+
+pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll, Tls } {
+    let Pool { entries, .. } = move p
+    Vec.drain_with(move entries) { move e => Entry.close(move e) }
+}
+
+pub fn Pool.connections(p: Pool) -> u64 { p.entries.len_linear() }
+
+pub fn Pool.active(p: Pool) -> u64 {
+    let n: u64 = 0
+    for i in 0..p.connections() {
+        if p.entries[i].serial != 0 { n += 1 }
+    }
+    n
+}
+
+priv fn Pool.index(p: Pool, handle: Exchange) -> u64 fails { rill.Error } {
+    if handle.serial != 0 {
+        for i in 0..p.connections() {
+            if p.entries[i].serial == handle.serial { return i }
+        }
+    }
+    fail rill.Error.State
+}
+
+priv fn Pool.drop_at(mut p: Pool, i: u64) needs { std.sys.Net, std.sys.Poll, Tls } {
+    let tail = p.entries.pop_linear() ?? return
+    if i == p.connections() {
+        Entry.close(move tail)
+    } else {
+        Entry.close(std.mem.replace(mut p.entries[i], move tail))
+    }
+}
+
+/// Drop expired idle sockets. Also called on checkout. No timer, worker,
+/// resolver or background task is required.
+pub fn Pool.prune(mut p: Pool) needs { Network } {
+    let now = std.sys.Clock.now()
+    let i: u64 = 0
+    while i < p.connections() {
+        let then = p.entries[i].returned
+        if p.entries[i].serial == 0 && (now < then || now - then >= p.idle_ns) {
+            p.drop_at(i)
+        } else { i += 1 }
+    }
+}
+
+/// Returns after final headers, as Client.get does. The caller can hold
+/// multiple responses open and choose their read order. No waiting list.
+/// State means all connections are occupied or this pool has been exhausted.
+pub fn Pool.get(mut p: Pool, target: str, interval: Option<rill.Interval>, stop: () -> bool) -> Exchange needs { Network } fails { rill.Error } {
+    if stop() { fail rill.Error.Canceled }
+    if p.sequence == std.u64.MAX { fail rill.Error.State }
+    p.prune()
+    let slot = p.connections()
+    let latest: u64 = 0
+    for i in 0..p.connections() {
+        if p.entries[i].serial == 0 && p.entries[i].returned >= latest {
+            latest = p.entries[i].returned
+            slot = i
+        }
+    }
+    if slot == p.connections() {
+        if slot >= p.capacity { fail rill.Error.State }
+        let client = Client.connect(p.origin, p.limits, stop)?
+        p.entries.push_linear(Entry { client })
+    }
+    errdefer p.drop_at(slot)
+    p.entries[slot].client.get(target, interval, stop)?
+    p.sequence += 1
+    p.entries[slot].serial = p.sequence
+    Exchange { serial: p.sequence }
+}
+
+pub fn Pool.response(p: Pool, handle: Exchange) -> view rill.Response from { p } fails { rill.Error } {
+    let slot = p.index(handle)?
+    p.entries[slot].client.response()
+}
+
+/// Finish using the returned bytes before the next operation on the pool.
+pub fn Pool.read(mut p: Pool, handle: Exchange, stop: () -> bool) -> [u8] from { p } needs { Network } fails { rill.Error } {
+    let slot = p.index(handle)?
+    p.entries[slot].client.read(stop)?
+}
+
+pub fn Pool.read_into(mut p: Pool, handle: Exchange, mut output: std.bytes.Bytes, stop: () -> bool) -> u64 needs { Network } fails { rill.Error } {
+    // Never leave bytes from an earlier response in the destination
+    // when an expired handle fails before Client.read_into is reached.
+    output.clear()
+    let slot = p.index(handle)?
+    p.entries[slot].client.read_into(mut output, stop)?
+}
+
+/// Release once even after a failed read. A fully consumed reusable
+/// response returns the socket to the idle list. All other sockets close.
+/// Returns true when the socket was retained.
+pub fn Pool.release(mut p: Pool, handle: Exchange) -> bool needs { Network } fails { rill.Error } {
+    let slot = p.index(handle)?
+    if !p.entries[slot].client.available() {
+        p.drop_at(slot)
+        return false
+    }
+    p.entries[slot].serial = 0
+    p.entries[slot].returned = std.sys.Clock.now()
+    true
+}

@@ -16,6 +16,7 @@ consumer:
 test-core: plain consumer
     python3 -Bu tests/loopback.py .work/plain
     python3 -Bu tests/interruption.py .work/plain
+    python3 -Bu tests/pool.py .work/plain
 
 tls:
     mkdir -p .work
@@ -29,6 +30,7 @@ test: plain tls consumer
     blood check
     python3 -Bu tests/loopback.py .work/plain .work/secure
     python3 -Bu tests/interruption.py .work/plain .work/secure
+    python3 -Bu tests/pool.py .work/plain .work/secure
 
 # Read RSS and descriptor counts for just the local probe process.
 test-lifetime: plain tls
