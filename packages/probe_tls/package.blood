@@ -6,8 +6,8 @@ Package {
     caps: [.Net, .Clock, .Stdio, .Env, .Fs]
     deps: [
         Dep { name: "rill" },
-        Dep { name: "transport", caps: [.Net, .Clock] },
-        Dep { name: "secure", allow_ffi: true, caps: [.Net, .Clock] },
+        Dep { name: "rill.net", caps: [.Net, .Clock] },
+        Dep { name: "rill.openssl", allow_ffi: true, caps: [.Net, .Clock] },
         Dep { name: "probe", caps: [.Net, .Clock, .Stdio, .Env, .Fs] }
     ]
 }

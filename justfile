@@ -10,7 +10,10 @@ plain:
     blood test packages/rill
     blood build probe.main --release -o .work/plain
 
-test-core: plain
+consumer:
+    python3 -B tests/consumer.py
+
+test-core: plain consumer
     python3 -Bu tests/loopback.py .work/plain
 
 tls:
@@ -21,7 +24,7 @@ tls:
     .work/close-test
     blood build probe_tls.main --release -o .work/secure
 
-test: plain tls
+test: plain tls consumer
     blood check
     python3 -Bu tests/loopback.py .work/plain .work/secure
 

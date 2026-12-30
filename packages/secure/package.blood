@@ -1,9 +1,9 @@
 Package {
-    name: "secure"
+    name: "rill.openssl"
     version: "0.0.1"
     src: "src"
     caps: [.Net, .Clock]
-    deps: [Dep { name: "transport", caps: [.Net, .Clock] }]
+    deps: [Dep { name: "rill.net", caps: [.Net, .Clock] }]
     ffi: Ffi {
         symbols: ["rill_*"]
         common: Link {

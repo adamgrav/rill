@@ -1,0 +1,10 @@
+Package {
+    name: "count"
+    version: "0.0.1"
+    entry: "count.main"
+    caps: [.Stdio, .Net, .Clock, .Env]
+    deps: [
+        Dep { name: "rill" }
+        Dep { name: "rill.net", caps: [.Net, .Clock] }
+    ]
+}

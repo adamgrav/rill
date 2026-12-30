@@ -1,0 +1,30 @@
+namespace count
+
+// A consumer with no filesystem or TLS provider. The test binds this
+// ephemeral port on loopback and inspects every request it receives.
+fn payload(port: u16) -> u64 needs { rill.net.Network } fails { rill.Error } {
+    let source = rill.net.Origin { ip: "127.0.0.1", host: "localhost", port }
+    let connection = rill.net.Client.connect(source, rill.net.Limits {}, { => false })?
+    defer rill.net.Client.close(move connection)
+    let count: u64 = 0
+    for target in ["/file", "/chunk"] {
+        connection.get(target, .None, { => false })?
+        if connection.response().code != 200 { fail rill.Error.Protocol }
+        loop {
+            let bytes = connection.read({ => false })?
+            if bytes.is_empty() { break }
+            count += bytes.len()
+        }
+    }
+    count
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, rill.net.Tls.Unavailable } {
+        let port = std.num.parse_u64(std.sys.Env.arg(0) ?? return 2) ?? return 2
+        if port == 0 || port > 65535 { return 2 }
+        let bytes = payload(port.to_u16()) ?? return 1
+        std.sys.Stdio.write_out("$bytes\n") ?? return 3
+        0
+    }
+}

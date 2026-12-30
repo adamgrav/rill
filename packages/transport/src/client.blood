@@ -1,4 +1,4 @@
-namespace transport
+namespace rill.net
 
 pub bundle Network = { std.sys.Net, std.sys.Poll, std.sys.Clock, Tls }
 

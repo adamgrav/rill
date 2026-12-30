@@ -1,4 +1,4 @@
-namespace secure
+namespace rill.openssl
 
 pub extern service Shim {
     fn open(socket: i32, host: std.ffi.CStr, ca: std.ffi.CStr) -> u64 = "rill_open";
@@ -8,7 +8,7 @@ pub extern service Shim {
     fn close(id: u64, graceful: i32) = "rill_free";
 }
 
-pub layer OpenSSL: transport.Tls needs { Shim } {
+pub layer OpenSSL: rill.net.Tls needs { Shim } {
     fn open(socket: i32, host: str, ca: str) -> u64 {
         provide { std.mem.Arena } {
             let name = std.ffi.CStr.from_str(host) ?? return 0

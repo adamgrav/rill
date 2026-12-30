@@ -1,4 +1,4 @@
-namespace transport
+namespace rill.net
 
 // Optional nonblocking TLS service. The default provider fails closed.
 // Operations return a positive count, 0 at EOF or one of the values below.

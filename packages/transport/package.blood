@@ -1,5 +1,5 @@
 Package {
-    name: "transport"
+    name: "rill.net"
     version: "0.0.1"
     caps: [.Net, .Clock]
     src: "src"
