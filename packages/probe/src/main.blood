@@ -12,7 +12,9 @@ pub fn run() needs { rill.net.Network, std.sys.Env, std.sys.Fs, std.sys.Stdio } 
     let stop = std.num.parse_u64(args[6]) ?? fail rill.Error.BadRequest
     if port == 0 || port > 65535 || count == 0 || count > 10000 || stop > 600000 { fail rill.Error.BadRequest }
     let request: Option<rill.Interval> = .None
-    if args[7] != "-" {
+    let retry = args[7] == "recover"
+    if retry && (count != 1 || stop != 0) { fail rill.Error.BadRequest }
+    if !retry && args[7] != "-" {
         let start = std.num.parse_u64(args[7]) ?? fail rill.Error.BadRequest
         request = .Some(rill.Interval { first: start, tag: "\"one\"" })
     }
@@ -21,6 +23,7 @@ pub fn run() needs { rill.net.Network, std.sys.Env, std.sys.Fs, std.sys.Stdio } 
     let limits = rill.net.Limits { idle_ms: idle, total_ms: total, connect_ms: std.num.min(idle, 15000) }
     let dest = std.sys.Fs.open(args[2], .CreateNew) ?? fail rill.Error.Transfer
     defer std.sys.Fs.close_quiet(move dest)
+    if retry { recover(origin, limits, args[1], dest)?; return }
     let begin = std.sys.Clock.now()
     let wait = stop * 1000000
     let c = rill.net.Client.connect(origin, limits, { => wait > 0 && std.sys.Clock.now() - begin >= wait })?

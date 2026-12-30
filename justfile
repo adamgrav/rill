@@ -15,6 +15,7 @@ consumer:
 
 test-core: plain consumer
     python3 -Bu tests/loopback.py .work/plain
+    python3 -Bu tests/interruption.py .work/plain
 
 tls:
     mkdir -p .work
@@ -27,6 +28,7 @@ tls:
 test: plain tls consumer
     blood check
     python3 -Bu tests/loopback.py .work/plain .work/secure
+    python3 -Bu tests/interruption.py .work/plain .work/secure
 
 # TLS + development headers for the matched curl control are in .#bench.
 controls:

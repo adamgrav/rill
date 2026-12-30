@@ -13,7 +13,7 @@ import time
 DATA = bytes(range(251)) * 2173 + b"\0end"
 
 
-def fixture(directory):
+def fixture(directory, *, include_ip=False):
     """Ephemeral CA and server certificate. No changes to any trust store."""
     def run(*args):
         subprocess.run(["openssl", *args], cwd=directory, check=True, capture_output=True, timeout=15)
@@ -24,7 +24,8 @@ def fixture(directory):
         "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign")
     run("req", "-new", "-nodes", "-newkey", "rsa:2048", "-subj", "/CN=localhost",
         "-keyout", "leaf.key", "-out", "leaf.csr")
-    (directory / "ext").write_text("subjectAltName=DNS:localhost\nbasicConstraints=critical,CA:FALSE\n"
+    extra = ",IP:127.0.0.1" if include_ip else ""
+    (directory / "ext").write_text(f"subjectAltName=DNS:localhost{extra}\nbasicConstraints=critical,CA:FALSE\n"
                                    "keyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n")
     run("x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
         "-days", "1", "-out", "leaf.pem", "-extfile", "ext")

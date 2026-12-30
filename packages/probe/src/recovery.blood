@@ -1,0 +1,58 @@
+namespace probe
+
+// One narrowly scoped caller policy for the recovery test. The library never
+// retries. Only a transport break in the middle of a known-length entity is
+// eligible, using the same origin, target, total length and strong ETag.
+// Output is a fresh, private test file. No in-place restart or publication.
+struct Progress {
+    start: u64
+    first: u64 = 0
+    received: u64 = 0
+    size: u64 = 0
+    tag: str = ""
+}
+
+fn Progress.fetch(mut p: Progress, origin: rill.net.Origin, limits: rill.net.Limits, target: str,
+    fd: std.os.Fd) needs { rill.net.Network, std.sys.Fs } fails { rill.Error } {
+    let c = rill.net.Client.connect(origin, limits, { => false })?
+    defer rill.net.Client.close(move c)
+    let interval: Option<rill.Interval> = .None
+    if p.received > 0 {
+        interval = .Some(rill.Interval { first: p.received, total: .Some(p.size), tag: p.tag.clone() })
+    }
+    c.get(target, interval, { => false })?
+    if p.received == 0 {
+        if c.response().code != 200 { fail rill.Error.Protocol }
+        p.size = c.response().length ?? fail rill.Error.Protocol
+        p.tag = c.response().tag.clone()
+    } else if c.response().code != 206 { fail rill.Error.WrongRange }
+    loop {
+        let data = c.read({ => false })?
+        if data.is_empty() { break }
+        if p.first == 0 { p.first = std.sys.Clock.now() - p.start }
+        std.sys.Fs.write_all(fd, data) ?? fail rill.Error.State
+        p.received += data.len()
+    }
+    if p.received != p.size { fail rill.Error.Truncated }
+}
+
+fn recover(origin: rill.net.Origin, limits: rill.net.Limits, target: str, fd: std.os.Fd)
+    needs { rill.net.Network, std.sys.Fs, std.sys.Stdio } fails { rill.Error } {
+    let p = Progress { start: std.sys.Clock.now() }
+    let kept: u64 = 0
+    match move (try p.fetch(origin, limits, target, fd)) {
+        .Ok(_) => ()
+        .Err(reason) => {
+            if (reason != .Truncated && reason != .Transfer) || p.received == 0 ||
+               p.received >= p.size || p.tag.is_empty() || p.tag.starts_with("W/") {
+                fail reason
+            }
+            kept = p.received
+            std.sys.Fs.sync(fd, .Ordered) ?? fail rill.Error.Transfer
+            p.fetch(origin, limits, target, fd)?
+        }
+    }
+    std.sys.Fs.sync(fd, .Ordered) ?? fail rill.Error.Transfer
+    let elapsed = std.sys.Clock.now() - p.start
+    std.sys.Stdio.write_out("ok ${p.received} ${p.first} $elapsed $kept\n") ?? fail rill.Error.Transfer
+}

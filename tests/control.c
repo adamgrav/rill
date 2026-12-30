@@ -39,6 +39,10 @@ static size_t receive(char *bytes, size_t size, size_t n, void *ctx) {
 #define SET(name, value) do { if (curl_easy_setopt(e, CURLOPT_##name, value)) return 3; } while (0)
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--version")) {
+        puts(curl_version());
+        return 0;
+    }
     if (argc != 6 || argv[2][0] != '/' || strchr(argv[2], '\r') || strchr(argv[2], '\n')) return 2;
     int port = atoi(argv[1]);
     int count = atoi(argv[4]);
