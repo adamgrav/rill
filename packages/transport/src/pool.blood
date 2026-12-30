@@ -13,12 +13,14 @@ linear struct Entry {
     client: Client
     serial: u64 = 0
     returned: u64 = 0
+    reported: bool = false
+    watch: Watch = .Off
 }
 
 // The serial excludes earlier uses of this pool. Two live pools can
 // both have serial 1. Their connections cannot own the same descriptor.
 // The start stamp also disambiguates a later allocation of that fd.
-priv fn Entry.handle(e: Entry) -> Exchange {
+fn Entry.handle(e: Entry) -> Exchange {
     Exchange { serial: e.serial, started: e.client.start, socket: e.client.fd.borrow().raw_fd() }
 }
 
@@ -37,18 +39,23 @@ pub linear struct Pool {
     priv idle_ns: u64
     priv sequence: u64 = 0
     priv entries: Vec<Entry>
+    priv poll: std.sys.Poller
+    priv events: Vec<std.sys.PollEvent> = Vec.new()
+    priv turn: u64 = 0
 }
 
 /// Sockets are opened lazily. Close the pool to change the destination,
 /// TLS settings or resolution, or to discard all outstanding responses.
-pub fn Pool.new(move origin: Origin, limits: Limits, capacity: u64, keep_ms: u64) -> Pool fails { rill.Error } {
+pub fn Pool.new(move origin: Origin, limits: Limits, capacity: u64, keep_ms: u64) -> Pool needs { std.sys.Poll } fails { rill.Error } {
     if capacity == 0 || capacity > 16 || keep_ms == 0 || keep_ms > 600000 { fail rill.Error.BadRequest }
     let _ = origin.endpoint(limits)?
-    Pool { origin: move origin, limits, capacity, idle_ns: keep_ms * 1000000, entries: Vec.new_linear<Entry>() }
+    let poll = std.sys.Poll.open() ?? fail rill.Error.Transfer
+    Pool { origin: move origin, limits, capacity, poll, idle_ns: keep_ms * 1000000, entries: Vec.new_linear<Entry>() }
 }
 
 pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll, Tls } {
-    let Pool { entries, .. } = move p
+    let Pool { entries, poll, .. } = move p
+    std.sys.Poll.close(mut poll) ?? ()
     Vec.drain_with(move entries) { move e => Entry.close(move e) }
 }
 
@@ -116,6 +123,7 @@ pub fn Pool.start(mut p: Pool, target: str, interval: Option<rill.Interval>, sto
     errdefer p.drop_at(slot)
     p.entries[slot].client.begin(target, interval, stop)?
     p.sequence += 1
+    p.entries[slot].reported = false
     p.entries[slot].serial = p.sequence
     p.entries[slot].handle()
 }
@@ -168,6 +176,7 @@ pub fn Pool.read_into(mut p: Pool, handle: Exchange, mut output: std.bytes.Bytes
 /// Returns true when the socket was retained.
 pub fn Pool.release(mut p: Pool, handle: Exchange) -> bool needs { Network } fails { rill.Error } {
     let slot = p.index(handle)?
+    p.interest(slot, .Off)?
     if !p.entries[slot].client.available() {
         p.drop_at(slot)
         return false

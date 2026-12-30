@@ -20,6 +20,9 @@ import time
 from bench import MIB, timed
 from loopback import fixture
 
+ACTIVE = ("start", "next", "multi")
+WAITS = ("fixed", "hold-head", "hold-body", "paced")
+DELAY = .080
 COUNT = 8
 PROGRAMS = ("get", "start", "multi")
 PROFILES = ("fixed", "delay", "paced", "skew")
@@ -35,6 +38,16 @@ EXPECTED = [hashlib.sha256(b"".join(PAYLOAD[i, j] for i in range(COUNT))).digest
 def measure(program, profile, trial, position, context=None, authority="-"):
     activity, errors = [], []
     mutex = threading.Lock()
+    observations = {}
+
+    def withhold(i):
+        # Observe both other files just before releasing file zero.
+        # These sizes track accepted writes. They do not promise sync.
+        time.sleep(DELAY)
+        snapshot = [(Path(work) / str(other)).stat().st_size - i * SIZE for other in (1, 2)]
+        with mutex:
+            assert i not in observations and all(0 <= n <= SIZE for n in snapshot)
+            observations[i] = snapshot
 
     class Server(ThreadingHTTPServer):
         daemon_threads = False
@@ -69,11 +82,15 @@ def measure(program, profile, trial, position, context=None, authority="-"):
             content = PAYLOAD[i, j]
             with mutex:
                 activity.append((i, j, self.client_address[1], time.monotonic_ns()))
+            if profile == "hold-head" and j == 0:
+                withhold(i)
             if profile == "delay":
                 time.sleep(.025)
             self.send_response(200)
             self.send_header("Content-Length", str(SIZE))
             self.end_headers()
+            if profile == "hold-body" and j == 0:
+                withhold(i)
             if profile == "skew" and j == 0:
                 time.sleep(.035)
             due = time.monotonic()
@@ -126,6 +143,10 @@ def measure(program, profile, trial, position, context=None, authority="-"):
                   # Time between the first and last GET arriving at the
                   # origin in the seven groups after connection setup.
                   spread_ms=statistics.median(gaps[1:]), gaps_ms=gaps)
+    if profile in ("hold-head", "hold-body"):
+        sizes = [n for i in range(COUNT) for n in observations[i]]
+        assert len(sizes) == 2 * COUNT
+        result.update(progress=sizes, other_complete=sizes.count(SIZE), other_mib=sum(sizes) / MIB)
     for k in ("cpu_ms", "energy_mj", "wakeups", "footprint_mib"):
         if row[k] >= 0:
             result[k] = round(row[k], 4)
@@ -135,13 +156,14 @@ def measure(program, profile, trial, position, context=None, authority="-"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke", action="store_true", help="one order per case")
+    parser.add_argument("--events", action="store_true", help="compare waiting in turns with taking ready data")
     args = parser.parse_args()
-    arrangements = list(itertools.permutations(PROGRAMS))
+    arrangements = list(itertools.permutations(ACTIVE if args.events else PROGRAMS))
     if args.smoke:
         arrangements = arrangements[:1]
     with tempfile.TemporaryDirectory() as folder:
         ctx, ca = fixture(folder)
-        cases = [(p, secure) for p in PROFILES for secure in (False, True)]
+        cases = [(p, secure) for p in (WAITS if args.events else PROFILES) for secure in (False, True)]
         for trial, order in enumerate(arrangements):
             for slot in range(len(cases)):
                 profile, secure = cases[(trial + slot) % len(cases)]

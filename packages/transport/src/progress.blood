@@ -1,0 +1,103 @@
+namespace rill.net
+
+/// One step of an HTTP response. Only Data fills the caller's buffer.
+/// Read response(id) on Headers before accepting any payload.
+@derive(Copy, Eq)
+pub enum Progress {
+    Headers, Data, Complete, Failed { issue: rill.Error }
+}
+
+@derive(Copy, Eq)
+pub struct Update {
+    pub id: Exchange
+    pub kind: Progress
+}
+
+@derive(Copy, Eq)
+enum Watch { Off, Read, Write }
+
+// The worker owns these registrations. The underlying descriptor still
+// belongs to its client. Remove registrations before reuse or close.
+fn Pool.interest(mut p: Pool, slot: u64, watch: Watch) needs { std.sys.Poll } fails { rill.Error } {
+    let old = p.entries[slot].watch
+    if old == watch { return }
+    let socket = p.entries[slot].client.fd.borrow()
+    if watch == .Off {
+        std.sys.Poll.deregister_fd(mut p.poll, socket) ?? fail rill.Error.Transfer
+    } else {
+        let interest = if watch == .Write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+        let token = std.sys.Token { raw: p.entries[slot].serial }
+        if old == .Off {
+            std.sys.Poll.register_fd(mut p.poll, socket, token, interest) ?? fail rill.Error.Transfer
+        } else {
+            std.sys.Poll.modify_fd(mut p.poll, socket, token, interest) ?? fail rill.Error.Transfer
+        }
+    }
+    p.entries[slot].watch = watch
+}
+
+priv fn Entry.progress(mut e: Entry, mut output: std.bytes.Bytes) -> Option<Progress> needs { Network } fails { rill.Error } {
+    if !e.client.headers_ready() {
+        if e.client.advance_headers({ => false }, false)? { return .Some(Progress.Headers) }
+    } else {
+        let n = e.client.gather(mut output, { => false }, false)?
+        if n > 0 { return .Some(Progress.Data) }
+        if e.client.decoder.done() { return .Some(Progress.Complete) }
+    }
+    .None
+}
+
+priv fn Entry.pending(e: Entry) -> bool { e.serial != 0 && !e.reported }
+
+// Try each active socket, including any bytes already buffered in TLS.
+// A cancelled wait leaves each exchange live. Poll only after every
+// participant ran out of ready bytes. Wake for the earliest deadline.
+priv fn Pool.sleep_until_ready(mut p: Pool) needs { std.sys.Clock, std.sys.Poll } fails { rill.Error } {
+    let nanos: u64 = 50000000
+    for i in 0..p.connections() {
+        if !p.entries[i].pending() { continue }
+        let interest = if p.entries[i].client.need_write { Watch.Write } else { Watch.Read }
+        p.interest(i, interest)?
+        let left = p.entries[i].client.remaining({ => false }) ?? 0
+        nanos = std.num.min(nanos, left)
+    }
+    if nanos != 0 {
+        let _ = std.sys.Poll.wait(mut p.poll, mut p.events, .Some(nanos)) ?? fail rill.Error.Transfer
+    }
+}
+
+/// Wait for a step from any started exchange. Read and save the data
+/// before calling again. Release each Complete or Failed handle once.
+/// A failure of one exchange is reported on that handle only. An error
+/// of the shared poller fails the call and requires closing the pool.
+/// State means there is no unfinished exchange. Canceled cancels the
+/// wait only. Release requests to abandon them, or call next again.
+pub fn Pool.next(mut p: Pool, mut output: std.bytes.Bytes, stop: () -> bool) -> Update needs { Network } fails { rill.Error } {
+    output.clear()
+    loop {
+        if stop() { fail rill.Error.Canceled }
+        let pending = false
+        let n = p.connections()
+        for index in 0..n {
+            let i = (p.turn + index) % n
+            if !p.entries[i].pending() { continue }
+            pending = true
+            let progress: Option<Progress> = match move (try p.entries[i].progress(mut output)) {
+                .Ok(value) => value
+                .Err(issue) => {
+                    output.clear()
+                    .Some(Progress.Failed { issue })
+                }
+            }
+            let .Some(kind) = progress else { continue }
+            if kind == .Complete || kind is .Failed {
+                p.entries[i].reported = true
+                p.interest(i, .Off)?
+            }
+            p.turn = (i + 1) % n
+            return Update { id: p.entries[i].handle(), kind }
+        }
+        if !pending { fail rill.Error.State }
+        p.sleep_until_ready()?
+    }
+}

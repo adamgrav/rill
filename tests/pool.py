@@ -18,6 +18,18 @@ def run(binary, name, ctx=None, ca="-"):
     resumed = threading.Event()
     spawned = threading.Event()
 
+    intervals = (192, 768, 1536, 2304, 3072)
+
+    def synchronized():
+        if len(records) in intervals:
+            assert spawned.wait(3)
+            samples.append(counters(process.pid))
+        # The reader must wait for whichever socket becomes ready.
+        if len(records) % 48 == 0:
+            time.sleep(.002)
+
+    barrier = threading.Barrier(3, action=synchronized, timeout=4)
+
     class Origin(ThreadingHTTPServer):
         daemon_threads = False
 
@@ -73,7 +85,17 @@ def run(binary, name, ctx=None, ca="-"):
                     self.close_connection = True
                 return
             assert "Range" not in self.headers
-            if path == "/wait":
+            if path == "/header":
+                self.wfile.write(b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n"
+                                 b"HTTP/1.1 200 OK\r\nContent-Length: ")
+                assert resumed.wait(4), "an incomplete header blocked the other client"
+                self.wfile.write(b"5\r\n\r\nfirst")
+            elif path == "/middle":
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                                 b"2\r\nfi\r\n3\r")
+                assert resumed.wait(4), "a partial chunk blocked the other client"
+                self.wfile.write(b"\nrst\r\n0\r\n\r\n")
+            elif path == "/wait":
                 assert resumed.wait(4), "start waited for response headers"
                 self.header(200, 5)
                 self.wfile.write(b"first")
@@ -94,7 +116,9 @@ def run(binary, name, ctx=None, ca="-"):
                 self.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
                                  b"2\r\nse\r\n4\r\ncond\r\n0\r\n\r\n")
             elif path in ("/ok", "/last", "/close", "/next", "/stale"):
-                if name == "churn" and len(records) in (192, 768, 1536, 2304, 3072):
+                if name == "events":
+                    barrier.wait()
+                if name == "churn" and len(records) in intervals:
                     # The origin withholds the third response until the
                     # sampler has counted all three active descriptors.
                     assert path == "/last" and spawned.wait(3)
@@ -143,6 +167,19 @@ def run(binary, name, ctx=None, ca="-"):
     assert not errors, (name, errors)
     if name == "overlap":
         assert records == [("/hold", 1), ("/chunk", 2), ("/range", 2)]
+    elif name in ("wait", "hold", "header", "middle"):
+        ids = dict(records)
+        assert len(records) == 3 and ids["/chunk"] == ids["/signal"] != ids["/" + name]
+        assert len(sockets) == 2
+    elif name.startswith("notify-"):
+        ids = dict(records)
+        slow = {"notify-cut": "/truncated", "notify-busy": "/refusal"}.get(name, "/no-header")
+        assert len(records) == 3 and ids["/ok"] == ids["/last"] != ids[slow]
+        assert len(sockets) == 2
+        if name == "notify-time":
+            assert .273 < duration < 2
+        if name == "notify-stop":
+            assert .088 < duration < 2
     elif name == "scoped":
         assert records == [("/ok", 1), ("/chunk", 2)]
     elif name == "delayed":
@@ -158,17 +195,18 @@ def run(binary, name, ctx=None, ca="-"):
         assert records == [("/stale", 1), ("/last", 2)]
     elif name == "close":
         assert records == [("/open", 1), ("/open", 2)]
-    elif name == "churn":
+    elif name in ("churn", "events"):
         assert len(records) == 3072 and len(sockets) == 66
         retired = set()
         for i in range(0, len(records), 3):
             group = records[i:i + 3]
             retiring = i // 3 % 16 == 15
-            assert [r[0] for r in group] == ["/ok", "/close" if retiring else "/ok", "/last"]
+            expected = ["/ok", "/close" if retiring else "/ok", "/last"]
+            assert sorted(r[0] for r in group) == sorted(expected)
             used = {r[1] for r in group}
             assert len(used) == 3 and not retired.intersection(used)
             if retiring:
-                retired.add(group[1][1])
+                retired.add(next(serial for path, serial in group if path == "/close"))
         assert len(retired) == 64 and len(samples) == 5
         rss, descriptors = zip(*samples)
         assert len(set(descriptors)) == 1 and min(descriptors) > 0
@@ -186,8 +224,9 @@ def run(binary, name, ctx=None, ca="-"):
 
 
 def check(program, ctx=None, ca="-"):
-    for name in ("scoped", "overlap", "delayed", "cancel", "timeout", "undrained", "refusal", "truncated",
-                 "expire", "wrong", "stale", "close", "churn"):
+    for name in ("wait", "hold", "header", "middle", "notify-cut", "notify-busy", "notify-stop",
+                 "notify-time", "scoped", "overlap", "delayed", "cancel", "timeout", "undrained", "refusal", "truncated",
+                 "expire", "wrong", "stale", "close", "churn", "events"):
         run(program, name, ctx, ca)
 
 

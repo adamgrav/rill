@@ -143,6 +143,44 @@ priv fn churn(mut pool: rill.net.Pool) needs { rill.net.Network } fails { rill.E
     }
 }
 
+// Vary ordering and force a change of descriptor while the late
+// connections are parked in the shared readiness set.
+priv fn event_churn(mut pool: rill.net.Pool) needs { rill.net.Network } fails { rill.Error } {
+    let output = std.bytes.Bytes.new()
+    for round in 0..1024 {
+        let first = pool.start("/ok", .None, { => false })?
+        let replace = round % 16 == 15
+        let middle = pool.start(if replace { "/close" } else { "/ok" }, .None, { => false })?
+        let last = pool.start("/last", .None, { => false })?
+        let ids = [first, middle, last]
+        let headers: Vec<bool> = [false, false, false]
+        let bodies: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+        let done: u64 = 0
+        while pool.active() > 0 {
+            let event = pool.next(mut output, { => false })?
+            let index: u64 = if event.id == first { 0 } else if event.id == middle { 1 } else { 2 }
+            check_pool(ids[index] == event.id)?
+            match event.kind {
+                .Headers => {
+                    check_pool(!headers[index] && pool.response(event.id)?.code == 200)?
+                    headers[index] = true
+                }
+                .Data => {
+                    check_pool(headers[index] && output.len() != 0)?
+                    bodies[index].push_bytes(output.view_of())
+                }
+                .Complete => {
+                    check_pool((bodies[index].to_str() ?? "") == (if index == 2 { "last" } else { "ok" }))?
+                    check_pool(pool.release(event.id)? == (!replace || index != 1))?
+                    done += 1
+                }
+                .Failed { issue } => fail issue
+            }
+        }
+        check_pool(done == 3 && pool.connections() == (if replace { 2 } else { 3 }))?
+    }
+}
+
 priv fn invalid_limit(capacity: u64, age: u64) needs { rill.net.Network } fails { rill.Error } {
     let source = rill.net.Origin { ip: "127.0.0.1", host: "localhost", port: 1 }
     match move (try rill.net.Pool.new(move source, rill.net.Limits {}, capacity, age)) {
@@ -166,6 +204,132 @@ priv fn scoped(mut first: rill.net.Pool, move source: rill.net.Origin) needs { r
     accept(mut second, two, "second", false, true)?
 }
 
+// Do not release the slow response until the faster socket has
+// delivered a chunked body and has been reused for a third GET.
+priv fn interleave(mut pool: rill.net.Pool, name: str) needs { rill.net.Network } fails { rill.Error } {
+    let output = std.bytes.Bytes.new()
+    check_pool((try pool.next(mut output, { => false })) is .Err(.State))?
+    let first = pool.start("/$name", .None, { => false })?
+    let second = pool.start("/chunk", .None, { => false })?
+    let wake = second
+    let a = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.new()
+    let c = std.bytes.Bytes.new()
+    let saw_first = false
+    let saw_second = false
+    let saw_signal = false
+    while pool.active() > 0 {
+        let event = pool.next(mut output, { => false })?
+        let id = event.id
+        check_pool(id == first || id == second || id == wake)?
+        check_pool((event.kind == .Data) == (output.len() != 0))?
+        match event.kind {
+            .Headers => {
+                let response = pool.response(id)?
+                check_pool(response.code == 200)?
+                if id == first {
+                    check_pool(!saw_first)?
+                    saw_first = true
+                } else if id == second {
+                    check_pool(!saw_second && response.chunked)?
+                    saw_second = true
+                } else {
+                    check_pool(!saw_signal)?
+                    saw_signal = true
+                }
+            }
+            .Data => {
+                if id == first {
+                    check_pool(saw_first)?
+                    a.push_bytes(output.view_of())
+                } else if id == second {
+                    check_pool(saw_second)?
+                    b.push_bytes(output.view_of())
+                } else {
+                    check_pool(saw_signal)?
+                    c.push_bytes(output.view_of())
+                }
+            }
+            .Complete => {
+                if id == first { check_pool(wake != second)? }
+                check_pool(pool.release(id)?)?
+                if id == second {
+                    check_pool((b.to_str() ?? "") == "second" && pool.active() == 1)?
+                    wake = pool.start("/signal", .None, { => false })?
+                }
+            }
+            .Failed { issue } => fail issue
+        }
+    }
+    check_pool((a.to_str() ?? "") == "first" && (c.to_str() ?? "") == "ok")?
+    check_pool(pool.connections() == 2 && pool.active() == 0)?
+    check_pool((try pool.next(mut output, { => false })) is .Err(.State))?
+}
+
+priv fn isolate(mut pool: rill.net.Pool, name: str) needs { rill.net.Network } fails { rill.Error } {
+    let output = std.bytes.Bytes.new()
+    let path = if name == "notify-cut" { "/truncated" }
+        else if name == "notify-busy" { "/refusal" } else { "/no-header" }
+    let first = pool.start(path, .None, { => false })?
+    let second = pool.start("/ok", .None, { => false })?
+    let start = std.sys.Clock.now()
+    let late = name == "notify-stop"
+    let received = std.bytes.Bytes.new()
+    let stopped = false
+    let healthy = false
+    let failed = false
+    loop {
+        if failed && healthy { break }
+        let result = try pool.next(mut output, { => late && std.sys.Clock.now() - start >= 90000000 })
+        let event = match move result {
+            .Err(issue) => {
+                check_pool(late && issue == .Canceled && output.len() == 0)?
+                check_pool(healthy && !failed && pool.active() == 1)?
+                check_pool(!pool.release(first)?)?
+                stopped = true
+                break
+            }
+            .Ok(value) => value
+        }
+        check_pool((event.kind == .Data) == (output.len() != 0))?
+        if event.id == first {
+            match event.kind {
+                .Headers => {
+                    let head = pool.response(first)?
+                    if name == "notify-busy" {
+                        check_pool(head.code == 503 && head.retry_after == "70")?
+                        check_pool(!pool.release(first)?)?
+                        failed = true
+                    } else { check_pool(name == "notify-cut" && head.code == 200)? }
+                }
+                .Data => check_pool(name == "notify-cut")?
+                .Complete => fail rill.Error.Protocol
+                .Failed { issue } => {
+                    if name == "notify-time" { check_pool(issue == .Timeout)? }
+                    else { check_pool(name == "notify-cut" && (issue == .Truncated || issue == .Transfer))? }
+                    check_pool(!pool.release(first)?)?
+                    failed = true
+                }
+            }
+        } else {
+            check_pool(event.id == second && !healthy)?
+            match event.kind {
+                .Headers => check_pool(pool.response(second)?.code == 200)?
+                .Data => received.push_bytes(output.view_of())
+                .Complete => {
+                    check_pool(pool.release(second)?)?
+                    healthy = true
+                }
+                .Failed { issue } => fail issue
+            }
+        }
+    }
+    check_pool((received.to_str() ?? "") == "ok" && pool.active() == 0 && pool.connections() == 1)?
+    check_pool(healthy && (stopped == late) && (failed != late))?
+    let last = pool.get("/last", .None, { => false })?
+    accept(mut pool, last, "last", true, true)?
+}
+
 fn pooled(args: [str]) needs { rill.net.Network, std.sys.Stdio } fails { rill.Error } {
     if args.len() != 4 { fail rill.Error.BadRequest }
     let port = std.num.parse_u64(args[1]) ?? fail rill.Error.BadRequest
@@ -174,9 +338,9 @@ fn pooled(args: [str]) needs { rill.net.Network, std.sys.Stdio } fails { rill.Er
     let secure = args[2] != "-"
     let origin = rill.net.Origin { ip: "127.0.0.1", host: "localhost", port: port.to_u16(),
         secure, ca_file: if secure { args[2].clone() } else { "" } }
-    let limits = rill.net.Limits { idle_ms: if name == "timeout" { 275 } else { 4000 } }
+    let limits = rill.net.Limits { idle_ms: if name == "timeout" || name == "notify-time" { 275 } else { 4000 } }
     let age: u64 = if name == "expire" { 60 } else { 20000 }
-    let capacity: u64 = if name == "churn" { 3 } else { 2 }
+    let capacity: u64 = if name == "churn" || name == "events" { 3 } else { 2 }
     let pool = rill.net.Pool.new(move origin, limits, capacity, age)?
     defer rill.net.Pool.close(move pool)
     check_pool(pool.connections() == 0 && pool.active() == 0)?
@@ -192,9 +356,16 @@ fn pooled(args: [str]) needs { rill.net.Network, std.sys.Stdio } fails { rill.Er
             secure, ca_file: if secure { args[2].clone() } else { "" } }
         scoped(mut pool, move fresh)?
     }
+    else if name == "wait" || name == "hold" || name == "header" || name == "middle" {
+        interleave(mut pool, name)?
+    }
+    else if name == "notify-cut" || name == "notify-time" || name == "notify-stop" || name == "notify-busy" {
+        isolate(mut pool, name)?
+    }
     else if name == "delayed" { delayed(mut pool)? }
     else if name == "expire" { expire(mut pool)? }
     else if name == "wrong" || name == "stale" { rejected(mut pool, name == "stale")? }
+    else if name == "events" { event_churn(mut pool)? }
     else if name == "churn" { churn(mut pool)? }
     else if name == "close" {
         let _ = pool.get("/open", .None, { => false })?

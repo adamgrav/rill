@@ -34,6 +34,7 @@ pub linear struct Client {
     priv poll: std.sys.Poller
     priv events: Vec<std.sys.PollEvent> = Vec.new()
     priv writing: bool = true
+    priv need_write: bool = false
     priv tls: u64 = 0
     priv host: str
     priv port: u16
@@ -158,6 +159,7 @@ fn Client.refill(mut c: Client, stop: () -> bool, wait: bool) -> bool needs { Ne
     if c.at < c.end { return true }
     c.at = 0
     c.end = 0
+    c.need_write = false
     loop {
         let _ = c.remaining(stop)?
         if c.tls == 0 {
@@ -176,7 +178,10 @@ fn Client.refill(mut c: Client, stop: () -> bool, wait: bool) -> bool needs { Ne
             c.buffer.resize(WINDOW, 0)
             let code = Tls.read(c.tls, mut c.buffer.slice_mut(0, WINDOW))
             if code < 0 {
-                if !wait && (code == WANT_READ || code == WANT_WRITE) { return false }
+                if !wait && (code == WANT_READ || code == WANT_WRITE) {
+                    c.need_write = code == WANT_WRITE
+                    return false
+                }
                 c.progress(code, stop)?
                 continue
             }
@@ -215,12 +220,17 @@ fn Client.begin(mut c: Client, target: str, range: Option<rill.Interval>, stop: 
 fn Client.headers_ready(c: Client) -> bool { !c.failed && c.decoder.started() }
 
 fn Client.await_headers(mut c: Client, stop: () -> bool) needs { Network } fails { rill.Error } {
+    let _ = c.advance_headers(stop, true)?
+}
+
+fn Client.advance_headers(mut c: Client, stop: () -> bool, wait: bool) -> bool needs { Network } fails { rill.Error } {
     errdefer { c.failed = true }
     if c.fresh || c.failed { fail rill.Error.State }
     while !c.decoder.started() {
-        let _ = c.refill(stop, true)?
+        if !c.refill(stop, wait)? { return false }
         c.at += c.decoder.headers(c.buffer.view_range(c.at, c.end))?
     }
+    true
 }
 
 fn Client.next_piece(mut c: Client, stop: () -> bool, wait: bool) -> [u8] from { c } needs { Network } fails { rill.Error } {
@@ -251,9 +261,13 @@ pub fn Client.read(mut c: Client, stop: () -> bool) -> [u8] from { c } needs { N
 /// Discard the connection. Only retain bytes if the caller independently
 /// checks the representation and verifies the completed file before use.
 pub fn Client.read_into(mut c: Client, mut output: std.bytes.Bytes, stop: () -> bool) -> u64 needs { Network } fails { rill.Error } {
+    c.gather(mut output, stop, true)?
+}
+
+fn Client.gather(mut c: Client, mut output: std.bytes.Bytes, stop: () -> bool, wait: bool) -> u64 needs { Network } fails { rill.Error } {
     output.clear()
     for _ in 0..64 {
-        let data = c.next_piece(stop, output.len() == 0)?
+        let data = c.next_piece(stop, wait && output.len() == 0)?
         if data.is_empty() { break }
         output.push_bytes(data)
         if output.len() >= WINDOW { break }

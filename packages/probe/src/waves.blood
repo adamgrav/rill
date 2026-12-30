@@ -7,8 +7,8 @@ fn waves(args: [str]) needs { rill.net.Network, std.sys.Fs, std.sys.Stdio } fail
     let port = std.num.parse_u64(args[1]) ?? fail rill.Error.BadRequest
     let rounds = std.num.parse_u64(args[3]) ?? fail rill.Error.BadRequest
     if port == 0 || port > 65535 || rounds == 0 || rounds > 128 { fail rill.Error.BadRequest }
-    if args[5] != "get" && args[5] != "start" { fail rill.Error.BadRequest }
-    let overlap = args[5] == "start"
+    if args[5] != "get" && args[5] != "start" && args[5] != "next" { fail rill.Error.BadRequest }
+    let overlap = args[5] != "get"
     let secure = args[4] != "-"
     let source = rill.net.Origin { ip: "127.0.0.1", host: "localhost", port: port.to_u16(),
         secure, ca_file: if secure { args[4].clone() } else { "" } }
@@ -31,6 +31,27 @@ fn waves(args: [str]) needs { rill.net.Network, std.sys.Fs, std.sys.Stdio } fail
             let id = if overlap { pool.start(path, .None, { => false })? }
                 else { pool.get(path, .None, { => false })? }
             exchanges.push(id)
+        }
+        if args[5] == "next" {
+            while pool.active() > 0 {
+                let event = pool.next(mut buf, { => false })?
+                let i: u64 = if event.id == exchanges[0] { 0 } else if event.id == exchanges[1] { 1 } else { 2 }
+                if exchanges[i] != event.id { fail rill.Error.State }
+                match event.kind {
+                    .Headers => {
+                        let head = pool.response(event.id)?
+                        if head.code != 200 || head.length != .Some(524288) { fail rill.Error.Protocol }
+                    }
+                    .Data => {
+                        if first == 0 { first = std.sys.Clock.now() - begin }
+                        std.sys.Fs.write_all(dest[i], buf.view_of()) ?? fail rill.Error.Transfer
+                        total += buf.len()
+                    }
+                    .Complete => { if !pool.release(event.id)? { fail rill.Error.State } }
+                    .Failed { issue } => fail issue
+                }
+            }
+            continue
         }
         for id in exchanges {
             let reply = pool.headers(id, { => false })?
