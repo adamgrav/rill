@@ -73,7 +73,19 @@ def run(binary, name, ctx=None, ca="-"):
                     self.close_connection = True
                 return
             assert "Range" not in self.headers
-            if path in ("/hold", "/keep"):
+            if path == "/wait":
+                assert resumed.wait(4), "start waited for response headers"
+                self.header(200, 5)
+                self.wfile.write(b"first")
+            elif path == "/signal":
+                self.header(200, 2)
+                self.wfile.write(b"ok")
+                resumed.set()
+            elif path == "/no-header":
+                self.close_connection = True
+                with contextlib.suppress(ConnectionResetError, ssl.SSLEOFError):
+                    assert self.rfile.read(1) == b""
+            elif path in ("/hold", "/keep"):
                 self.header(200, 5)
                 if path == "/hold":
                     assert resumed.wait(4), "head blocked the other client"
@@ -131,6 +143,11 @@ def run(binary, name, ctx=None, ca="-"):
     assert not errors, (name, errors)
     if name == "overlap":
         assert records == [("/hold", 1), ("/chunk", 2), ("/range", 2)]
+    elif name == "delayed":
+        ids = dict(records)
+        assert sorted(ids) == ["/last", "/no-header", "/signal", "/wait"] and len(records) == 4
+        assert ids["/signal"] != ids["/wait"] and ids["/last"] != ids["/no-header"]
+        assert len(sockets) == 2
     elif name == "expire":
         assert records == [("/keep", 1), ("/ok", 2), ("/next", 3), ("/last", 4)]
     elif name == "wrong":
@@ -167,7 +184,7 @@ def run(binary, name, ctx=None, ca="-"):
 
 
 def check(program, ctx=None, ca="-"):
-    for name in ("overlap", "cancel", "timeout", "undrained", "refusal", "truncated",
+    for name in ("overlap", "delayed", "cancel", "timeout", "undrained", "refusal", "truncated",
                  "expire", "wrong", "stale", "close", "churn"):
         run(program, name, ctx, ca)
 

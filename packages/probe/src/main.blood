@@ -5,6 +5,7 @@ namespace probe
 pub fn run() needs { rill.net.Network, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { rill.Error } {
     let args = std.os.args()
     if !args.is_empty() && args[0] == "pool" { pooled(args.view_of())?; return }
+    if !args.is_empty() && args[0] == "waves" { waves(args.view_of())?; return }
     let buffered = args.len() == 11 && args[10] == "buffered"
     if args.len() != 10 && !buffered { fail rill.Error.BadRequest }
     let port = std.num.parse_u64(args[0]) ?? fail rill.Error.BadRequest

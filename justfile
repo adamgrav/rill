@@ -44,12 +44,13 @@ controls:
     flags=(-std=c17 -O3 -Wall -Wextra -Werror)
     "$BLOOD_CC" "${flags[@]}" tests/measure.c -o .work/measure
     "$BLOOD_CC" "${flags[@]}" -I"$RILL_CURL_INCLUDE" -L"$RILL_CURL_LIB" -Wl,-rpath,"$RILL_CURL_LIB" tests/control.c -lcurl -o .work/control-nix
+    "$BLOOD_CC" "${flags[@]}" -I"$RILL_CURL_INCLUDE" -L"$RILL_CURL_LIB" -Wl,-rpath,"$RILL_CURL_LIB" tests/multi.c -lcurl -o .work/multi
     if [[ $(uname -s) == Darwin ]]; then
         /usr/bin/clang "${flags[@]}" tests/control.c -lcurl -o .work/control
-        otool -L .work/control .work/control-nix
+        otool -L .work/control .work/control-nix .work/multi
     else
         cp .work/control-nix .work/control
-        ldd .work/control
+        ldd .work/control .work/multi
     fi
 
 # Optional upstream control uses Blood's own pinned packages, cleartext only.
@@ -62,3 +63,7 @@ bench rounds="6": plain tls controls
     extra=()
     if [[ $(uname -s) == Darwin ]]; then extra+=(--nix); fi
     python3 -Bu tests/bench.py --rounds {{quote(rounds)}} "${extra[@]}"
+
+# All three connections live in one process. A full grid has 144 rows.
+bench-pool: plain tls controls
+    python3 -Bu tests/pool_bench.py

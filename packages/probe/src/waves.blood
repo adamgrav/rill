@@ -1,0 +1,59 @@
+namespace probe
+
+// One process, three files, three sockets, one response per file per
+// wave. Measure the effect of overlapping the waits for final headers.
+fn waves(args: [str]) needs { rill.net.Network, std.sys.Fs, std.sys.Stdio } fails { rill.Error } {
+    if args.len() != 6 { fail rill.Error.BadRequest }
+    let port = std.num.parse_u64(args[1]) ?? fail rill.Error.BadRequest
+    let rounds = std.num.parse_u64(args[3]) ?? fail rill.Error.BadRequest
+    if port == 0 || port > 65535 || rounds == 0 || rounds > 128 { fail rill.Error.BadRequest }
+    if args[5] != "get" && args[5] != "start" { fail rill.Error.BadRequest }
+    let overlap = args[5] == "start"
+    let secure = args[4] != "-"
+    let source = rill.net.Origin { ip: "127.0.0.1", host: "localhost", port: port.to_u16(),
+        secure, ca_file: if secure { args[4].clone() } else { "" } }
+    let dest = Vec.new_linear<std.os.Fd>()
+    defer Vec.drain_with(move dest) { move file => std.sys.Fs.close_quiet(move file) }
+    for i in 0..3 {
+        let target = std.sys.Fs.open("${args[2]}/$i", .CreateNew) ?? fail rill.Error.Transfer
+        dest.push_linear(move target)
+    }
+    let begin = std.sys.Clock.now()
+    let pool = rill.net.Pool.new(move source, rill.net.Limits {}, 3, 15000)?
+    defer rill.net.Pool.close(move pool)
+    let buf = std.bytes.Bytes.new()
+    let first: u64 = 0
+    let total: u64 = 0
+    for wave in 0..rounds {
+        let exchanges: Vec<rill.net.Exchange> = Vec.new()
+        for i in 0..3 {
+            let path = "/$wave/$i"
+            let id = if overlap { pool.start(path, .None, { => false })? }
+                else { pool.get(path, .None, { => false })? }
+            exchanges.push(id)
+        }
+        for id in exchanges {
+            let reply = pool.headers(id, { => false })?
+            if reply.code != 200 || reply.length != .Some(524288) { fail rill.Error.Protocol }
+        }
+        let done: Vec<bool> = [false, false, false]
+        while pool.active() > 0 {
+            for i in 0..3 {
+                if done[i] { continue }
+                let id = exchanges[i]
+                let n = pool.read_into(id, mut buf, { => false })?
+                if n == 0 {
+                    if !pool.release(id)? { fail rill.Error.State }
+                    done[i] = true
+                    continue
+                }
+                if first == 0 { first = std.sys.Clock.now() - begin }
+                std.sys.Fs.write_all(dest[i], buf.view_of()) ?? fail rill.Error.Transfer
+                total += n
+            }
+        }
+    }
+    for i in 0..3 { std.sys.Fs.sync(dest[i], .Ordered) ?? fail rill.Error.Transfer }
+    let elapsed = std.sys.Clock.now() - begin
+    std.sys.Stdio.write_out("ok $total $first $elapsed true\n") ?? fail rill.Error.Transfer
+}

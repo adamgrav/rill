@@ -48,6 +48,24 @@ priv fn overlapping(mut pool: rill.net.Pool) needs { rill.net.Network } fails { 
     check_pool(pool.active() == 0 && pool.connections() == 2)?
 }
 
+// The server cannot answer /wait until the second request arrives.
+// Reading the response prematurely must not change its state.
+priv fn delayed(mut pool: rill.net.Pool) needs { rill.net.Network } fails { rill.Error } {
+    let first = pool.start("/wait", .None, { => false })?
+    check_pool((try pool.response(first)) is .Err(.State))?
+    check_pool((try pool.read(first, { => false })) is .Err(.State))?
+    let signal = pool.start("/signal", .None, { => false })?
+    check_pool(pool.headers(signal, { => false })?.code == 200)?
+    accept(mut pool, signal, "ok", true, true)?
+    check_pool(pool.headers(first, { => false })?.code == 200)?
+    accept(mut pool, first, "first", false, true)?
+    let late = pool.start("/no-header", .None, { => false })?
+    check_pool((try pool.headers(late, { => true })) is .Err(.Canceled))?
+    check_pool(!pool.release(late)? && pool.connections() == 1)?
+    let last = pool.get("/last", .None, { => false })?
+    accept(mut pool, last, "last", true, true)?
+}
+
 priv fn failure(mut pool: rill.net.Pool, name: str) needs { rill.net.Network } fails { rill.Error } {
     let first = pool.get("/$name", .None, { => false })?
     // Give the healthy socket its own, later idle deadline.
@@ -155,6 +173,7 @@ fn pooled(args: [str]) needs { rill.net.Network, std.sys.Stdio } fails { rill.Er
         invalid_limit(2, 600001)?
         overlapping(mut pool)?
     }
+    else if name == "delayed" { delayed(mut pool)? }
     else if name == "expire" { expire(mut pool)? }
     else if name == "wrong" || name == "stale" { rejected(mut pool, name == "stale")? }
     else if name == "churn" { churn(mut pool)? }

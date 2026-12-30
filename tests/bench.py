@@ -115,6 +115,10 @@ def launch(binary, port, dest, count, ca, gate, buffered=False):
     if buffered:
         cmd.append("buffered")
     gate.wait(timeout=10)
+    return timed(binary, cmd)
+
+
+def timed(binary, cmd):
     start = time.monotonic_ns()
     with subprocess.Popen(list(map(str, cmd)), start_new_session=True, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, stdin=subprocess.DEVNULL) as p:

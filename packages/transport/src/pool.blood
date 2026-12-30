@@ -82,10 +82,10 @@ pub fn Pool.prune(mut p: Pool) needs { Network } {
     }
 }
 
-/// Returns after final headers, as Client.get does. The caller can hold
-/// multiple responses open and choose their read order. No waiting list.
+/// Connect and send one GET. Do not wait for the response. The caller
+/// can send other requests on separate sockets before awaiting headers.
 /// State means all connections are occupied or this pool has been exhausted.
-pub fn Pool.get(mut p: Pool, target: str, interval: Option<rill.Interval>, stop: () -> bool) -> Exchange needs { Network } fails { rill.Error } {
+pub fn Pool.start(mut p: Pool, target: str, interval: Option<rill.Interval>, stop: () -> bool) -> Exchange needs { Network } fails { rill.Error } {
     if stop() { fail rill.Error.Canceled }
     if p.sequence == std.u64.MAX { fail rill.Error.State }
     p.prune()
@@ -103,20 +103,44 @@ pub fn Pool.get(mut p: Pool, target: str, interval: Option<rill.Interval>, stop:
         p.entries.push_linear(Entry { client })
     }
     errdefer p.drop_at(slot)
-    p.entries[slot].client.get(target, interval, stop)?
+    p.entries[slot].client.begin(target, interval, stop)?
     p.sequence += 1
     p.entries[slot].serial = p.sequence
     Exchange { serial: p.sequence }
 }
 
-pub fn Pool.response(p: Pool, handle: Exchange) -> view rill.Response from { p } fails { rill.Error } {
+/// Wait for the final header of a started exchange. Release the handle
+/// even after a timeout, truncation or cancellation.
+pub fn Pool.headers(mut p: Pool, handle: Exchange, stop: () -> bool) -> view rill.Response from { p } needs { Network } fails { rill.Error } {
     let slot = p.index(handle)?
+    p.entries[slot].client.await_headers(stop)?
+    p.entries[slot].client.response()
+}
+
+/// Convenience operation that also waits for the response headers.
+/// Failed requests leave no live handle. No implicit reconnection.
+pub fn Pool.get(mut p: Pool, target: str, interval: Option<rill.Interval>, stop: () -> bool) -> Exchange needs { Network } fails { rill.Error } {
+    let handle = p.start(target, interval, stop)?
+    let slot = p.index(handle)?
+    errdefer p.drop_at(slot)
+    p.entries[slot].client.await_headers(stop)?
+    handle
+}
+
+priv fn Pool.ready(p: Pool, id: Exchange) -> u64 fails { rill.Error } {
+    let i = p.index(id)?
+    if !p.entries[i].client.headers_ready() { fail rill.Error.State }
+    i
+}
+
+pub fn Pool.response(p: Pool, handle: Exchange) -> view rill.Response from { p } fails { rill.Error } {
+    let slot = p.ready(handle)?
     p.entries[slot].client.response()
 }
 
 /// Finish using the returned bytes before the next operation on the pool.
 pub fn Pool.read(mut p: Pool, handle: Exchange, stop: () -> bool) -> [u8] from { p } needs { Network } fails { rill.Error } {
-    let slot = p.index(handle)?
+    let slot = p.ready(handle)?
     p.entries[slot].client.read(stop)?
 }
 
@@ -124,7 +148,7 @@ pub fn Pool.read_into(mut p: Pool, handle: Exchange, mut output: std.bytes.Bytes
     // Never leave bytes from an earlier response in the destination
     // when an expired handle fails before Client.read_into is reached.
     output.clear()
-    let slot = p.index(handle)?
+    let slot = p.ready(handle)?
     p.entries[slot].client.read_into(mut output, stop)?
 }
 
