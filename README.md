@@ -41,7 +41,7 @@ The example provides `std.sys.Host` and `rill.net.Tls.Unavailable`. For HTTPS us
 
 ## Multiple downloads
 
-[Pool](packages/transport/src/pool.blood) keeps **1–16 active and idle connections in total** to a single immutable origin. Open a different pool for a different destination, TLS setup or network path. The caller owns the pool and chooses the order in which to service responses. Close it on exit. The [count example](examples/count/src/main.blood) starts two requests and uses one of the returned sockets for a third.
+[Pool](packages/transport/src/pool.blood) keeps **1–16 active and idle connections in total** to a single immutable origin. Open a different pool for a different destination, TLS setup or network path. Never repurpose an existing socket for a new origin. The caller owns the pool and chooses the order in which to service responses. Close it on exit. The [count example](examples/count/src/main.blood) starts two requests and uses one of the returned sockets for a third.
 
 ```blood
 let pool = rill.net.Pool.new(move source, rill.net.Limits {}, 2, 15000)?
@@ -54,6 +54,31 @@ let two = pool.start("/chunk", .None, { => false })?
 * Check each response before saving. `read` and `read_into` take the handle first. Consume borrowed slices before any other operation on the pool.
 * Use a handle only on the pool that issued it. After a successful `start` or `get`, call `release(id)` exactly once, even on failure, or close the entire pool. A fully consumed healthy socket returns to the idle list. Releasing early or after failure closes it. A full pool and an expired handle return `State`.
 * The last argument to `new` is the maximum idle age in milliseconds, between 1 and 600,000. Checkout prunes stale connections. Call `prune` to do so earlier. No background timer, automatic retry or unbounded wait for pool capacity.
+
+### Waiting for whichever file can make progress
+
+For independent files, send the requests with `start` and use [`next`](packages/transport/src/progress.blood) in a single pull loop. The [ready example](examples/count/src/main.blood) runs this code in a separate workspace.
+
+```blood
+let output = std.bytes.Bytes.new()
+let count: u64 = 0
+while pool.active() > 0 {
+    let event = pool.next(mut output, { => false })?
+    if event.id != one && event.id != two { fail rill.Error.State }
+    match event.kind {
+        .Headers => {
+            if pool.response(event.id)?.code != 200 { fail rill.Error.Protocol }
+        }
+        .Data => { count += output.len() }
+        .Complete => { let _ = pool.release(event.id)? }
+        .Failed { issue } => fail issue
+    }
+}
+```
+
+Each call reports one exchange. A header event arrives before any body data for a request begun with `start`. If you already obtained headers via `get` or `headers`, `next` continues with the body. The buffer only contains data for the current `Data` event. Use the handle to choose a sink and consume the bytes before calling again. `Complete` and `Failed` are terminal. Release each handle, or close the pool as the example does on failure.
+
+The pool checks buffered bytes in turn and parks on a shared poller when every response needs more input. An exchange failure is local to that handle. Cancelling `next` stops the wait and leaves exchanges live. Release individual handles to abandon them, or call again. Close the pool on a poller error. An empty set of pending responses returns `State`. The caller still performs setup and disk writes synchronously. A slow sink can delay other responses. This loop does not impose file order or validate a final digest.
 
 ## Contracts
 
@@ -73,6 +98,6 @@ let two = pool.start("/chunk", .None, { => false })?
 
 ## Scope
 
-GET only. ASCII DNS names and IPv4 literals for the authority, origin-form request targets, identity coding, one outstanding request per client, one contiguous range. No cookies, authentication, POST, proxies, HTTP/2 or HTTP/3, background scheduling, durable journal, redirects, file publication, or automatic conversion of date-valued waits. There has been no public interoperability campaign or independent release review.
+GET only. ASCII DNS names and IPv4 literals for the authority, origin-form request targets, identity coding, one outstanding request per socket, one contiguous range. No cookies, authentication, POST, proxies, HTTP/2 or HTTP/3, background scheduling, durable journal, redirects, file publication, or automatic conversion of date-valued waits. There has been no public interoperability campaign or independent release review.
 
 [Measurements and reproduction](MEASUREMENTS.md) include all workload medians, negative results, and what the tests leave open. Keep the existing application transport while these gaps remain.

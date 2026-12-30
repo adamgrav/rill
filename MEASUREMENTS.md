@@ -151,3 +151,26 @@ just plain tls controls
 python3 -Bu tests/pool_bench.py > .work/pool.jsonl
 python3 -B tests/pool_results.py .work/pool.jsonl > .work/pool.csv
 ```
+
+### Make progress when another response stalls
+
+At `e4d017a` I kept the same three files, three sockets and origin and compared the `start` reader with [`Pool.next`](packages/transport/src/progress.blood) and libcurl multi. Each program sent all three GETs. In two conditions the first response went quiet for 80 ms, before the header or before the first body byte. The server observed the two other destinations before releasing that response. Each group offered two opportunities to finish an unaffected 512 KiB response, for 96 opportunities per program, condition, host and protocol.
+
+**All 768 unaffected responses** finished in time with `next` and all 768 with multi, across both operating systems, HTTP and HTTPS and both delays. None finished in time when the reader explicitly waited in file order. The observation measures file size at the time of the check. It excludes the final sync and hash comparison, which happened later. All files and paths passed those checks. Each host completed 144 trials.
+
+| Host | HTTPS condition | First data, in order | First data, next ready | First data, multi |
+| --- | --- | ---: | ---: | ---: |
+| Mac | Late header | 92.83 ms | 8.31 ms | 7.99 ms |
+| Mac | Late body | 93.19 ms | 11.07 ms | 8.31 ms |
+| Linux VM | Late header | 85.02 ms | 5.46 ms | 3.42 ms |
+| Linux VM | Late body | 84.11 ms | 5.80 ms | 3.15 ms |
+
+Finishing the entire batch still requires the slow file. With the Mac HTTPS header delay, the three median batch times were 736.84, 724.84 and 740.02 ms. Sending all the requests is useful. Waiting for the right response is a separate choice.
+
+[The pool tests](tests/pool.py) cover 22 cases per transport, including an incomplete chunk, an interim and partial final header, timeout, cancellation, release, rejecting a handle from a different pool, and socket retirement. In each of two 3,072-request checks, 64 of 66 sockets retired during the trial. Descriptor samples stayed at ten in both modes and on both hosts. Readiness is still cooperative. It cannot protect other files against a long blocking write or a slow connect or handshake.
+
+```sh
+just test test-lifetime controls
+python3 -Bu tests/pool_bench.py --events > .work/events.jsonl
+python3 -B tests/pool_results.py .work/events.jsonl > .work/events.csv
+```
