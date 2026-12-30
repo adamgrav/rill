@@ -1,6 +1,6 @@
 # Rill measurements
 
-The strongest case for more work is the streaming API and CPU cost on the Mac. The speed advantage nearly disappears under a shared bandwidth budget. On Linux the pinned libcurl control won the single HTTPS download. These are local results with a small number of trials.
+Under a shared bandwidth limit the readers often finish at about the same speed. On uncapped local connections the order depends on the platform, the sink and when the test runs. The [buffered read comparison](#choosing-a-read-method) includes two runs of identical Mac binaries with very different results. These are small, local experiments.
 
 ## What was measured
 
@@ -91,3 +91,36 @@ The [summary tool](tests/results.py) checks matching work and pairing. It emits 
 ## Longevity
 
 With the test added in `6be3333`, `just test-lifetime` handled 8,192 fixed, chunked, interim and bodyless responses per connection. Each of four runs (TCP and TLS on each platform) delivered exactly 63,587,172 verified bytes on one socket. Nine samples per process held six descriptors throughout. Plain and TLS RSS spans were 16 KiB and 16 KiB on macOS, 16 KiB and 0 KiB on Linux. Sampling after 512 requests excludes startup. The same test also withholds the TLS handshake to check timeout and cancellation. This is a bounded test, with no claim about indefinite lifetimes.
+
+## Choosing a read method
+
+The follow-up at `3d15477` compares borrowed slices with `read_into`. The latter waits for the first slice, then collects only what is ready. This can let a file sink make fewer calls. An extra copy can also cost more than it saves. For a parser that consumes views, start with `read`. For file output, measure both on representative arrivals.
+
+We used one host per platform, the same payload and flush checks as above, and all six program orders per case. Each column covers 144 observations. Three simultaneous files still means three processes. The reuse case makes sixteen requests on one connection. The paced cases have a shared 64 MiB/s ceiling.
+
+**Each cell contains median MiB/s in the order pinned libcurl / Rill slices / Rill buffered.**
+
+| Case | macOS first | macOS repeat | Linux |
+| --- | ---: | ---: | ---: |
+| 64 MiB HTTP | 20.86 / 140.26 / 137.09 | 1,044.84 / 1,919.39 / 1,865.68 | 841.27 / 1,109.63 / 1,061.39 |
+| 64 MiB chunked | 22.59 / 56.60 / 160.74 | 1,030.14 / 1,677.27 / 1,703.84 | 816.08 / 956.40 / 989.59 |
+| 3 × 32 MiB HTTP | 103.93 / 594.88 / 746.01 | 1,513.13 / 1,926.74 / 2,019.39 | 1,032.44 / 1,133.20 / 1,119.85 |
+| 32 MiB HTTPS | 34.60 / 45.31 / 241.81 | 630.67 / 772.65 / 892.89 | 581.83 / 615.68 / 669.41 |
+| 3 × 16 MiB HTTPS | 290.18 / 486.78 / 758.26 | 1,059.88 / 1,353.72 / 1,330.69 | 696.55 / 715.27 / 722.34 |
+| 16 × 256 KiB HTTPS | 42.14 / 68.95 / 93.56 | 137.34 / 209.92 / 206.71 | 145.48 / 152.67 / 152.46 |
+| 48 MiB paced HTTPS | 59.11 / 57.09 / 61.69 | 60.80 / 61.96 / 61.90 | 60.09 / 60.67 / 60.58 |
+| 3 × 16 MiB paced HTTPS | 61.25 / 62.03 / 62.18 | 60.75 / 61.72 / 61.81 | 59.48 / 59.74 / 59.77 |
+
+A separate test suite was finishing on the Mac during the first series. Less than four minutes separated the two starts. Both used the same executable hashes. On the first 32 MiB HTTPS comparison, the median interrupt wakeup counts were 2,051, 2,050 and 258.5. On the repeat they were 1, 0.5 and 0. These measurements do not identify the cause. Neither set of absolute rates should be treated as a general performance guarantee.
+
+On Linux, the buffered method improved the HTTPS median while costing throughput on the fixed HTTP case. In the first Linux grid above the control led the single HTTPS case. In this grid it trailed. Keep the two grids separate. They were run at different times with different Rill revisions and orders. First-payload latency for `read_into` is measured when the first block becomes available to the sink.
+
+On both hosts the [loopback checks](tests/loopback.py) tested each method on two stepped sources. The server withheld the next tiny piece until the destination contained the last one. Both methods also passed the [conditional restart tests](tests/interruption.py). Each completed one 8,192-response session per transport with six descriptors in every sample. The largest observed RSS spread was 80 KiB across these eight sessions.
+
+From the same benchmark shell on either platform, run the following. Record each pass in a separate file.
+
+```sh
+just test test-lifetime controls
+python3 -Bu tests/bench.py --nix --buffered --rounds 6 --cases fixed chunked three tls tls-three tls-reuse paced-tls paced-tls-three > .work/readers.jsonl
+python3 -B tests/results.py --expect 144 .work/readers.jsonl > .work/readers.csv
+```
