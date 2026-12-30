@@ -54,9 +54,10 @@ controls:
         ldd .work/control .work/multi
     fi
 
-# Optional upstream control uses Blood's own pinned packages, cleartext only.
+# Optional upstream control uses Blood’s pinned HTTP reactor and tls.awslc.
 reactor:
     python3 -B tests/build_reactor.py
+    python3 -B tests/check_reactor.py .work/control-blood
 
 bench rounds="6": plain tls controls
     #!/usr/bin/env bash

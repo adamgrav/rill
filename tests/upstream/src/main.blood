@@ -1,8 +1,8 @@
 namespace upstream
 
-fn run(begin: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
+fn run(begin: u64, scheme: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
     let args = std.os.args()
-    if args.len() != 5 || args[4] != "-" || args[1] != "/data" { return 2 }
+    if args.len() != 5 || args[1] != "/data" { return 2 }
     let port = std.num.parse_u64(args[0]) ?? return 2
     let count = std.num.parse_u64(args[3]) ?? return 2
     if port == 0 || port > 65535 || count == 0 || count > 10000 { return 2 }
@@ -11,7 +11,7 @@ fn run(begin: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys
     let first: u64 = 0
     let bytes: u64 = 0
     for _ in 0..count {
-        let request = http.ClientRequest.get("http://127.0.0.1:$port/data")
+        let request = http.ClientRequest.get("$scheme://127.0.0.1:$port/data")
             .with_max_response_bytes(512 * 1024 * 1024)
             .with_header("Accept-Encoding", "identity") ?? return 3
         let opened = http.Client.open(request) ?? return 4
@@ -35,10 +35,25 @@ fn run(begin: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, tls.Disabled } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
         let begin = std.sys.Clock.now()
-        provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
-            run(begin)
+        let args = std.os.args()
+        if args.len() != 5 { return 2 }
+        if args[4] == "-" {
+            provide { tls.Disabled } {
+                provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+                    return run(begin, "http")
+                }
+            }
+        }
+        // Scope the generated loopback CA to this one client. The
+        // operating system and the user's trust settings are untouched.
+        let ca = std.sys.Fs.read_regular_bounded_nofollow(args[4], 32768) ?? return 3
+        provide { std.sys.TlsRoots.Test, tls.awslc.Sys, tls.awslc.Live } {
+            std.sys.TlsRoots.Test.set_pem(ca.view_of())
+            provide { http.Client.Reactor(http.ClientReactorConfig { allow_private_ips: true }) } {
+                run(begin, "https")
+            }
         }
     }
 }

@@ -2,7 +2,32 @@
 
 Under a shared bandwidth limit the readers often finish at about the same speed. On uncapped local connections the order depends on the platform, the sink and when the test runs. The [buffered read comparison](#choosing-a-read-method) includes two runs of identical Mac binaries with very different results. These are small, local experiments.
 
-## What was measured
+## Blood 0.0.28 and HTTPS
+
+The [optional reactor control](tests/upstream) now accepts HTTPS using Blood’s [tls.awslc](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/tls/awslc/README.md) with its pinned native AWS-LC library. HTTP continues to use `tls.Disabled`. The control accepts only a fixed loopback resource and takes the temporary CA on the command line. The [smoke check](tests/check_reactor.py) verifies HTTP and HTTPS reuse, payloads and rejection of the wrong authority or address. This dependency and the temporary trust store are confined to the comparison. The normal Rill packages have no new dependencies.
+
+On the same Apple Silicon host, 12 rounds of each of the 15 cases produced 720 checked downloads or groups of downloads. Each client appeared in each position three times, with each immediate predecessor equally represented. The table shows median throughput in MiB/s and process CPU time in milliseconds. “System” means macOS libcurl. “Pinned” means the Nix libcurl using OpenSSL. Rill uses OpenSSL here. The Blood column includes the native TLS provider on HTTPS.
+
+| Case | Rill | Blood | System | Pinned |
+| --- | ---: | ---: | ---: | ---: |
+| 256 MiB HTTP | 2713 / 72 | 893 / 244 | 1334 / 166 | 1269 / 167 |
+| 32 MiB HTTPS | 733 / 35 | 611 / 44 | 119 / 256 | 588 / 44 |
+| 16 small responses on one HTTPS connection | 215 / 11 | 241 / 8 | 83 / 37 | 138 / 19 |
+| 48 MiB HTTPS at 64 MiB/s | 62.0 / 103 | 62.5 / 143 | 62.0 / 504 | 61.0 / 123 |
+| Three HTTPS files sharing 64 MiB/s | 61.9 / 162 | 62.2 / 157 | 61.6 / 536 | 60.5 / 189 |
+
+For the capped single file the median maximum resident set was 7.36 MiB for Rill, 3.88 for Blood, 7.53 for system curl and 13.45 for pinned curl. The CPU measurements include process startup, the read loop and file writes. In three-file cases CPU sums three processes. The controls differ in TLS backend and startup cost. The first-party client uses a loopback IP while the others use the same address with a localhost authority. The generated certificate covers both. These observations cannot isolate the cost of the parser or predict Internet download rates, battery lifetime or end-to-end app performance. The Mac also did other work during this run.
+
+Reproduce on Apple Silicon from the pinned bench shell. The first fetch of Blood's optional packages and AWS-LC archive needs network access.
+
+```sh
+nix develop .#bench
+just plain tls controls reactor
+python3 -Bu tests/bench.py --nix --blood --rounds 12 > .work/clients28.jsonl
+python3 -B tests/results.py --expect 720 .work/clients28.jsonl > .work/clients28.csv
+```
+
+## Earlier measurements with Blood 0.0.25
 
 The 2026-12-30 run used source `743165a` with Blood 0.0.25, release builds, generated payloads and a Python loopback server. [The runner](tests/bench.py) verifies the HTTP version, identity coding, request and connection counts, file length and SHA-256 before emitting a row. Each process writes a new file, issues an ordered flush and exits. Three-file cases launch **three processes** behind a barrier. They do not measure an integrated scheduler.
 

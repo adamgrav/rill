@@ -176,7 +176,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--nix", action="store_true", help="also compare against the pinned libcurl build")
-    parser.add_argument("--blood", action="store_true", help="compare against the optional Blood reactor over loopback HTTP")
+    parser.add_argument("--blood", action="store_true", help="add the Blood reactor over HTTP or HTTPS with tls.awslc")
     parser.add_argument("--buffered", action="store_true", help="compare both Rill reads and one libcurl control")
     parser.add_argument("--cases", nargs="+", choices=list(CASES), default=list(CASES))
     args = parser.parse_args()
@@ -191,8 +191,6 @@ def main():
         control = "nix" if args.nix else "curl"
         orders = list(itertools.permutations(("rill", "buffered", control)))
     elif args.blood:
-        if any(CASES[tag][-1] for tag in args.cases):
-            parser.error("the optional Blood control is HTTP-only, select cleartext cases")
         if args.nix:
             # Four balanced orders, each immediate predecessor once.
             orders = (("rill", "curl", "blood", "nix"), ("curl", "nix", "rill", "blood"),
@@ -200,7 +198,7 @@ def main():
         else:
             orders = (("rill", "blood"), ("blood", "rill"))
     with tempfile.TemporaryDirectory() as tmp:
-        ctx, ca = fixture(tmp) if any(CASES[tag][-1] for tag in args.cases) else (None, "-")
+        ctx, ca = fixture(tmp, include_ip=args.blood) if any(CASES[tag][-1] for tag in args.cases) else (None, "-")
         for tag in args.cases:
             _, count, size, *_ = CASES[tag]
             digest = hashlib.sha256()

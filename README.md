@@ -100,4 +100,4 @@ The pool checks buffered bytes in turn and parks on a shared poller when every r
 
 GET only. ASCII DNS names and IPv4 literals for the authority, origin-form request targets, identity coding, one outstanding request per socket, one contiguous range. No cookies, authentication, POST, proxies, HTTP/2 or HTTP/3, background scheduling, durable journal, redirects, file publication, or automatic conversion of date-valued waits. There has been no public interoperability campaign or independent release review.
 
-[Measurements and reproduction](MEASUREMENTS.md) include all workload medians, negative results, and what the tests leave open. Keep the existing application transport while these gaps remain.
+[The Blood 0.0.28 comparison](MEASUREMENTS.md#blood-0028-and-https) includes first-party HTTP and HTTPS streaming. The optional benchmark uses a native AWS-LC provider from Blood’s package catalog. [Measurements and reproduction](MEASUREMENTS.md) include all workload medians, negative results, and what the tests leave open. Keep the existing application transport while these gaps remain.

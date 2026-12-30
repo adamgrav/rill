@@ -16,6 +16,8 @@ def main():
         cwd = Path(tmp) / "control"
         shutil.copytree(root / "tests" / "upstream", cwd)
         subprocess.run(["blood", "pkg", "fetch"], cwd=cwd, env=env, check=True, timeout=160)
+        subprocess.run(["blood", "check", "--frozen"], cwd=cwd, env=env, check=True, timeout=160)
+        subprocess.run(["blood", "lint"], cwd=cwd, env=env, check=True, timeout=160)
         subprocess.run(["blood", "build", "upstream.main", "--release", "-o", output],
                        cwd=cwd, env=env, check=True, timeout=160)
         assert (cwd / "package.lock").read_bytes() == (root / "tests/upstream/package.lock").read_bytes()
