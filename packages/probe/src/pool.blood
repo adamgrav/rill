@@ -152,6 +152,20 @@ priv fn invalid_limit(capacity: u64, age: u64) needs { rill.net.Network } fails 
     }
 }
 
+priv fn scoped(mut first: rill.net.Pool, move source: rill.net.Origin) needs { rill.net.Network } fails { rill.Error } {
+    let second = rill.net.Pool.new(move source, rill.net.Limits {}, 1, 20000)?
+    defer rill.net.Pool.close(move second)
+    let one = first.get("/ok", .None, { => false })?
+    let two = second.get("/chunk", .None, { => false })?
+    check_pool(one != two)?
+    check_pool((try second.response(one)) is .Err(.State))?
+    check_pool((try second.release(one)) is .Err(.State))?
+    check_pool((try first.headers(two, { => false })) is .Err(.State))?
+    check_pool((try first.read(two, { => false })) is .Err(.State))?
+    accept(mut first, one, "ok", true, true)?
+    accept(mut second, two, "second", false, true)?
+}
+
 fn pooled(args: [str]) needs { rill.net.Network, std.sys.Stdio } fails { rill.Error } {
     if args.len() != 4 { fail rill.Error.BadRequest }
     let port = std.num.parse_u64(args[1]) ?? fail rill.Error.BadRequest
@@ -172,6 +186,11 @@ fn pooled(args: [str]) needs { rill.net.Network, std.sys.Stdio } fails { rill.Er
         invalid_limit(2, 0)?
         invalid_limit(2, 600001)?
         overlapping(mut pool)?
+    }
+    else if name == "scoped" {
+        let fresh = rill.net.Origin { ip: "127.0.0.1", host: "localhost", port: port.to_u16(),
+            secure, ca_file: if secure { args[2].clone() } else { "" } }
+        scoped(mut pool, move fresh)?
     }
     else if name == "delayed" { delayed(mut pool)? }
     else if name == "expire" { expire(mut pool)? }

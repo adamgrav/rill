@@ -143,6 +143,8 @@ def run(binary, name, ctx=None, ca="-"):
     assert not errors, (name, errors)
     if name == "overlap":
         assert records == [("/hold", 1), ("/chunk", 2), ("/range", 2)]
+    elif name == "scoped":
+        assert records == [("/ok", 1), ("/chunk", 2)]
     elif name == "delayed":
         ids = dict(records)
         assert sorted(ids) == ["/last", "/no-header", "/signal", "/wait"] and len(records) == 4
@@ -184,7 +186,7 @@ def run(binary, name, ctx=None, ca="-"):
 
 
 def check(program, ctx=None, ca="-"):
-    for name in ("overlap", "delayed", "cancel", "timeout", "undrained", "refusal", "truncated",
+    for name in ("scoped", "overlap", "delayed", "cancel", "timeout", "undrained", "refusal", "truncated",
                  "expire", "wrong", "stale", "close", "churn"):
         run(program, name, ctx, ca)
 
