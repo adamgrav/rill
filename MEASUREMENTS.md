@@ -1,0 +1,93 @@
+# Rill measurements
+
+The strongest case for more work is the streaming API and CPU cost on the Mac. The speed advantage nearly disappears under a shared bandwidth budget. On Linux the pinned libcurl control won the single HTTPS download. These are local results with a small number of trials.
+
+## What was measured
+
+The 2026-12-30 run used source `743165a` with Blood 0.0.25, release builds, generated payloads and a Python loopback server. [The runner](tests/bench.py) verifies the HTTP version, identity coding, request and connection counts, file length and SHA-256 before emitting a row. Each process writes a new file, issues an ordered flush and exits. Three-file cases launch **three processes** behind a barrier. They do not measure an integrated scheduler.
+
+* Apple Silicon, macOS 27.3.1. System libcurl 8.14.1 reports LibreSSL 3.3.6 and SecureTransport. Pinned libcurl 8.23.0 and Rill use OpenSSL 3.5.9. Blood’s separately pinned HTTP reactor is a cleartext control. Eight rounds in four balanced orders for each cleartext case and six permutations for each TLS case produced 410 measurements.
+* x86-64 Linux guest. Pinned libcurl 8.23.0 and Rill share OpenSSL 3.5.9. Four alternating rounds produced 120 measurements. VM load and server cost are uncontrolled across machines. Compare clients within one machine.
+
+The wall clock spans process start through exit, including the wrapper. CPU is summed across the child processes. Each result also records time to first payload, longest setup-through-flush time and maximum single-process resident memory. macOS adds summed peak footprints, interrupt wakeups and a process energy estimate. Summed peaks need not coincide. No server cost is charged to the clients. Energy and wakeups depend strongly on scheduling.
+
+## Median delivered MiB/s
+
+| Workload | Mac Rill | Mac system | Mac pinned | Mac Blood | Linux Rill | Linux pinned |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fixed` | 1708.9 | 1202.2 | 1034.5 | 877.6 | 1017.1 | 859.2 |
+| `chunked` | 1566.5 | 1159.2 | 998.6 | 880.5 | 828.9 | 752.9 |
+| `large` | 2781.9 | 1549.8 | 1455.1 | 917.6 | 1171.7 | 990.5 |
+| `reuse` | 484.1 | 358.5 | 259.5 | 395.7 | 276.6 | 238.5 |
+| `latency` | 19.5 | 18.4 | 17.4 | 18.0 | 21.8 | 21.3 |
+| `three` | 2134.7 | 1711.5 | 1465.8 | 1778.8 | 1163.6 | 932.4 |
+| `three-chunked` | 1931.4 | 1638.2 | 1391.1 | 1829.6 | 1059.6 | 1016.8 |
+| `three-reuse` | 553.3 | 437.4 | 289.3 | 538.1 | 269.5 | 232.0 |
+| `tls` | 747.9 | 130.1 | 625.6 | — | 512.5 | 543.7 |
+| `tls-reuse` | 206.6 | 89.2 | 138.3 | — | 142.5 | 131.4 |
+| `tls-three` | 1266.6 | 324.8 | 996.2 | — | 751.1 | 696.9 |
+| `paced` | 62.5 | 61.8 | 61.0 | 62.3 | 60.5 | 59.6 |
+| `paced-three` | 62.1 | 61.6 | 60.7 | 62.1 | 59.7 | 59.8 |
+| `paced-tls` | 61.8 | 61.8 | 60.8 | — | 59.6 | 59.5 |
+| `paced-tls-three` | 61.5 | 61.2 | 60.6 | — | 59.8 | 59.4 |
+
+## Median CPU milliseconds
+
+| Workload | Mac Rill | Mac system | Mac pinned | Mac Blood | Linux Rill | Linux pinned |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fixed` | 19.1 | 36.0 | 45.0 | 59.3 | 22.9 | 30.4 |
+| `chunked` | 24.2 | 38.0 | 47.4 | 60.0 | 24.2 | 32.2 |
+| `large` | 58.1 | 134.0 | 144.0 | 234.1 | 87.8 | 129.6 |
+| `reuse` | 5.7 | 9.3 | 17.9 | 9.8 | 5.3 | 10.6 |
+| `latency` | 14.4 | 29.6 | 45.7 | 35.7 | 7.8 | 14.6 |
+| `three` | 37.7 | 83.9 | 111.3 | 104.9 | 38.5 | 78.8 |
+| `three-chunked` | 51.1 | 91.7 | 120.4 | 108.8 | 42.2 | 64.1 |
+| `three-reuse` | 10.4 | 20.2 | 48.4 | 16.3 | 7.8 | 23.3 |
+| `tls` | 31.6 | 232.4 | 38.7 | — | 23.9 | 24.4 |
+| `tls-reuse` | 10.3 | 34.0 | 18.3 | — | 9.3 | 11.7 |
+| `tls-three` | 66.7 | 388.9 | 93.8 | — | 46.8 | 51.1 |
+| `paced` | 90.9 | 190.2 | 174.9 | 262.7 | 48.1 | 67.7 |
+| `paced-three` | 113.0 | 225.2 | 263.3 | 281.8 | 64.9 | 95.7 |
+| `paced-tls` | 169.0 | 468.3 | 205.3 | — | 90.6 | 88.9 |
+| `paced-tls-three` | 279.3 | 642.8 | 314.2 | — | 125.1 | 131.2 |
+
+## Reading the numbers
+
+* `fixed` and `chunked` transfer 64 MiB. `large` transfers 256 MiB. The respective three-process tests use 32 MiB per process. Each chunk is 64 KiB.
+* `reuse` sends 32 requests of 256 KiB. `three-reuse` sends 12 per process. `latency` sends six 1 MiB responses with a 40 ms server delay each.
+* `tls` is a 32 MiB download. `tls-reuse` sends 16 chunked responses of 256 KiB. `tls-three` transfers 16 MiB per process. Each paced case divides a 64 MiB/s limit equally among the clients over 48 MiB total.
+* All cold outliers remain. The first fixed Rill trial on macOS delivered 328.85 MiB/s. The fastest reached 1,871.15 MiB/s. The 32 MiB TLS range was 668.80–769.91 MiB/s on macOS. In Linux the Rill range of 493.91–556.75 overlapped the control’s 491.66–560.19. These medians are descriptive.
+* Rill’s median peak RSS in the 64 and 256 MiB single-process plain cases was 2.125 MiB in both on the Mac and 2.512 MiB in both on Linux. Both clients use a 128 KiB receive setting. Actual callback and write sizes differ. Library initialization, TLS implementation, file system and process startup all matter. The largest apparent macOS gain shrinks from roughly 5.8× to 1.2× when the TLS library is matched. This experiment cannot isolate the cause to a language, a cipher or a specific library version.
+
+## Reproduce
+
+From the repository root, enter `nix develop .#bench`. The optional upstream comparison uses the committed package lock. The initial fetch can require network access. The test server itself binds only to loopback.
+
+```sh
+just test
+just controls
+.work/control --version
+.work/control-nix --version
+```
+
+On macOS, run the following in that shell.
+
+```sh
+just reactor
+python3 -Bu tests/bench.py --nix --blood --rounds 8 --cases fixed chunked reuse latency three three-chunked three-reuse paced paced-three large > .work/http.jsonl
+python3 -Bu tests/bench.py --nix --rounds 6 --cases tls tls-reuse tls-three paced-tls paced-tls-three > .work/tls.jsonl
+python3 -B tests/results.py --expect 410 .work/http.jsonl .work/tls.jsonl > .work/mac.csv
+```
+
+On Linux the default curl control is already the pinned build.
+
+```sh
+python3 -Bu tests/bench.py --rounds 4 > .work/linux.jsonl
+python3 -B tests/results.py --expect 120 .work/linux.jsonl > .work/linux.csv
+```
+
+The [summary tool](tests/results.py) checks matching work and pairing. It emits medians, observed speed ranges and the median per-round Rill/control throughput ratio. Use separate input files per machine.
+
+## Longevity
+
+With the test added in `6be3333`, `just test-lifetime` handled 8,192 fixed, chunked, interim and bodyless responses per connection. Each of four runs (TCP and TLS on each platform) delivered exactly 63,587,172 verified bytes on one socket. Nine samples per process held six descriptors throughout. Plain and TLS RSS spans were 16 KiB and 16 KiB on macOS, 16 KiB and 0 KiB on Linux. Sampling after 512 requests excludes startup. The same test also withholds the TLS handshake to check timeout and cancellation. This is a bounded test, with no claim about indefinite lifetimes.
