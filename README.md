@@ -2,19 +2,35 @@
 
 A small, experimental HTTP/1.1 download client in Blood. Open a connection, ask for a byte range, inspect the response, and pull a slice only when the sink is ready.
 
-This is a local research project. The question is whether a small client can make streaming, cancellation and resumption cheap and predictable enough to justify maintaining a second implementation alongside [Blood’s HTTP package](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/http/README.md).
+Rill supports GET and single byte ranges. The caller handles DNS, redirects and retries. Read the [limits](#scope) before using it outside the examples.
+
+The [measurements](MEASUREMENTS.md) compare throughput, CPU time and memory with libcurl and [Blood’s HTTP package](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/http/README.md).
 
 ## Try it locally
 
-The workspace pins Blood 0.0.28 for Apple Silicon macOS and x86-64 Linux. The first Nix invocation needs access to its inputs. Once cached, the normal tests run entirely on loopback with generated files and temporary certificates.
+The workspace pins Blood 0.0.28 for Apple Silicon macOS and x86-64 Linux. On macOS install the Xcode command line tools. On NixOS enable `nix-ld` for the upstream compiler. The first Nix invocation needs access to its inputs. Once cached, the normal tests run entirely on loopback with generated files and temporary certificates.
 
 ```sh
+export BLOOD_NO_VERDICT_CACHE=1 BLOOD_OFFLINE=1
 nix develop .#core -c just test-core
 nix develop -c just test
 nix develop -c just test-lifetime
 ```
 
 [Count](examples/count/src/main.blood) is a complete caller. `just consumer` builds it in a fresh workspace with only the two Blood packages, then checks a single connection and a pool of two. It prints the total payload size. [The recovery example](packages/probe/src/recovery.blood) demonstrates a single, conditional suffix request after an interrupted transfer.
+
+## Use it in another workspace
+
+For plain HTTP, copy the complete [rill](packages/rill) and [transport](packages/transport) directories, including their licenses, into a Blood 0.0.28 workspace under `packages/`. Include `"packages/*"` in the workspace members. The package in `transport` is named `rill.net`.
+
+Add these entries to the caller’s `deps` and grant the caller `.Net` and `.Clock`. See [Count’s manifest](examples/count/package.blood) for a runnable example with argument handling and output.
+
+```blood
+Dep { name: "rill" }
+Dep { name: "rill.net", caps: [.Net, .Clock] }
+```
+
+For HTTPS with OpenSSL, also copy [secure](packages/secure), supply the native headers and libraries, and opt into its FFI as in the [TLS probe manifest](packages/probe_tls/package.blood). The probe itself uses [shared test code](packages/probe). Only the example needs that code.
 
 ## A pull loop
 
@@ -100,4 +116,9 @@ The pool checks buffered bytes in turn and parks on a shared poller when every r
 
 GET only. ASCII DNS names and IPv4 literals for the authority, origin-form request targets, identity coding, one outstanding request per socket, one contiguous range. No cookies, authentication, POST, proxies, HTTP/2 or HTTP/3, background scheduling, durable journal, redirects, file publication, or automatic conversion of date-valued waits. There has been no public interoperability campaign or independent release review.
 
-[The Blood 0.0.28 comparison](MEASUREMENTS.md#blood-0028-and-https) includes first-party HTTP and HTTPS streaming. The optional benchmark uses a native AWS-LC provider from Blood’s package catalog. [Measurements and reproduction](MEASUREMENTS.md) include all workload medians, negative results, and what the tests leave open. Keep the existing application transport while these gaps remain.
+[The Blood 0.0.28 comparison](MEASUREMENTS.md#blood-0028-and-https) includes first-party HTTP and HTTPS streaming. The optional benchmark uses a native AWS-LC provider from Blood’s package catalog. [Measurements and reproduction](MEASUREMENTS.md) include the 15-case client comparison, negative results and test limitations. Keep the existing application transport while these gaps remain.
+
+
+## Contributing and license
+
+See [Contributing](CONTRIBUTING.md) for the test matrix and how to report a comparison. Rill’s original code is [MIT licensed](LICENSE) by Countermatter. Each reusable package carries a copy. The optional TLS adapter links against OpenSSL. The separate comparison tools use libcurl and Blood’s optional AWS-LC provider. Those dependencies retain their own licenses.

@@ -10,13 +10,23 @@ On the same Apple Silicon host, 12 rounds of each of the 15 cases produced 720 c
 
 | Case | Rill | Blood | System | Pinned |
 | --- | ---: | ---: | ---: | ---: |
-| 256 MiB HTTP | 2713 / 72 | 893 / 244 | 1334 / 166 | 1269 / 167 |
-| 32 MiB HTTPS | 733 / 35 | 611 / 44 | 119 / 256 | 588 / 44 |
-| 16 small responses on one HTTPS connection | 215 / 11 | 241 / 8 | 83 / 37 | 138 / 19 |
-| 48 MiB HTTPS at 64 MiB/s | 62.0 / 103 | 62.5 / 143 | 62.0 / 504 | 61.0 / 123 |
-| Three HTTPS files sharing 64 MiB/s | 61.9 / 162 | 62.2 / 157 | 61.6 / 536 | 60.5 / 189 |
+| 64 MiB HTTP | 1954.5 / 20.6 | 863.9 / 63.6 | 1162.9 / 43.1 | 947.3 / 55.7 |
+| 64 MiB chunked HTTP | 1683.2 / 26.5 | 856.2 / 64.3 | 1111.6 / 45.2 | 961.3 / 55.3 |
+| 32 × 256 KiB HTTP (reuse) | 534.7 / 5.3 | 380.2 / 10.7 | 329.7 / 11.2 | 241.4 / 20.8 |
+| 6 × 1 MiB HTTP (40 ms delay) | 21.2 / 9.4 | 20.3 / 18.9 | 20.0 / 18.3 | 19.6 / 29.8 |
+| 3 × 32 MiB HTTP | 2239.5 / 47.3 | 1836.3 / 119.8 | 1815.1 / 104.1 | 1528.8 / 131.3 |
+| 3 × 32 MiB chunked HTTP | 1921.9 / 77.8 | 1307.8 / 157.1 | 1348.5 / 138.8 | 1170.3 / 173.5 |
+| 3 × 12 × 256 KiB HTTP (reuse) | 552.7 / 12.7 | 486.6 / 20.6 | 311.9 / 30.7 | 223.5 / 66.1 |
+| 32 MiB HTTPS | 733.1 / 35.2 | 610.7 / 43.7 | 118.9 / 256.2 | 587.5 / 44.1 |
+| 16 × 256 KiB chunked HTTPS (reuse) | 214.8 / 10.7 | 240.9 / 8.4 | 82.9 / 37.2 | 138.1 / 19.3 |
+| 3 × 16 MiB HTTPS | 1080.7 / 87.9 | 1115.5 / 90.6 | 305.8 / 416.1 | 905.8 / 112.4 |
+| 48 MiB HTTP at 64 MiB/s | 62.9 / 36.5 | 62.0 / 86.6 | 62.4 / 57.4 | 61.1 / 73.6 |
+| 3 × 16 MiB HTTP sharing 64 MiB/s | 61.9 / 48.3 | 61.5 / 111.4 | 60.7 / 101.9 | 57.1 / 153.2 |
+| 48 MiB HTTPS at 64 MiB/s | 61.9 / 103.3 | 62.5 / 142.5 | 62.0 / 503.6 | 61.0 / 122.8 |
+| 3 × 16 MiB HTTPS sharing 64 MiB/s | 61.9 / 162.3 | 62.2 / 156.8 | 61.6 / 535.5 | 60.5 / 189.0 |
+| 256 MiB HTTP | 2713.1 / 71.7 | 893.5 / 244.2 | 1333.8 / 166.4 | 1268.6 / 166.6 |
 
-For the capped single file the median maximum resident set was 7.36 MiB for Rill, 3.88 for Blood, 7.53 for system curl and 13.45 for pinned curl. The CPU measurements include process startup, the read loop and file writes. In three-file cases CPU sums three processes. The controls differ in TLS backend and startup cost. The first-party client uses a loopback IP while the others use the same address with a localhost authority. The generated certificate covers both. These observations cannot isolate the cost of the parser or predict Internet download rates, battery lifetime or end-to-end app performance. The Mac also did other work during this run.
+For the capped single HTTPS file the median maximum resident set was 7.36 MiB for Rill, 3.88 for Blood, 7.53 for system curl and 13.45 for pinned curl. The CPU measurements include process startup, the read loop and file writes. In three-file cases CPU sums three processes. The controls differ in TLS backend and startup cost. The first-party client uses a loopback IP while the others use the same address with a localhost authority. The generated certificate covers both. These observations cannot isolate the cost of the parser or predict Internet download rates, battery lifetime or end-to-end app performance. The Mac also did other work during this run.
 
 Reproduce on Apple Silicon from the pinned bench shell. The first fetch of Blood's optional packages and AWS-LC archive needs network access.
 

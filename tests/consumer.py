@@ -9,6 +9,9 @@ from loopback import DATA, serve
 
 def main():
     root = Path(__file__).resolve().parents[1]
+    license_text = (root / "LICENSE").read_bytes()
+    for package in ("rill", "transport", "secure"):
+        assert license_text and (root / "packages" / package / "LICENSE").read_bytes() == license_text
     with tempfile.TemporaryDirectory() as tmp:
         app = Path(tmp)
         for package in ("transport", "rill"):
