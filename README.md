@@ -8,14 +8,20 @@ The [measurements](MEASUREMENTS.md) compare throughput, CPU time and memory with
 
 ## Try it locally
 
-The workspace pins Blood 0.0.28 for Apple Silicon macOS and x86-64 Linux. On macOS install the Xcode command line tools. On NixOS enable `nix-ld` for the upstream compiler. The first Nix invocation needs access to its inputs. Once cached, the normal tests run entirely on loopback with generated files and temporary certificates.
+From the repository root, use Blood 0.0.28, Clang, Python 3 and `just`. On macOS, install the Xcode command line tools. The tests use loopback connections and temporary files.
 
 ```sh
-export BLOOD_NO_VERDICT_CACHE=1 BLOOD_OFFLINE=1
-nix develop .#core -c just test-core
-nix develop -c just test
-nix develop -c just test-lifetime
+just test-core
 ```
+
+For the TLS and lifetime suites, install OpenSSL 3 with its headers and command-line tool. Set `BLOOD_CC` to a compiler that can find the OpenSSL headers and libraries. The [setup notes](CONTRIBUTING.md#test-environment) include a macOS example.
+
+```sh
+just test
+just test-lifetime
+```
+
+**Optional Nix setup.** The default flake includes the TLS tools on Apple silicon macOS and x86-64 Linux. With direnv configured, review `.envrc` and run `direnv allow` once. Otherwise, enter `nix develop` once per shell. For the core suite alone, `nix develop .#core` omits OpenSSL. On NixOS enable `nix-ld` for the upstream compiler.
 
 [Count](examples/count/src/main.blood) is a complete caller. `just consumer` builds it in a fresh workspace with only the two Blood packages, then checks a single connection and a pool of two. It prints the total payload size. [The recovery example](packages/probe/src/recovery.blood) demonstrates a single, conditional suffix request after an interrupted transfer.
 

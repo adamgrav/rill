@@ -2,15 +2,38 @@
 
 Start with a small loopback example and describe the bytes you expected the caller to receive. Include the operating system, Blood version and failing command. Use synthetic data. Leave live URLs, headers, keys, certificates and local paths out of reports.
 
-## Pick the smallest useful test
+## Test environment
 
-Run these commands from the repository root with Nix flakes enabled. Use the pinned shell and a clean checkout. The first Nix invocation fetches its own dependencies.
+See [Try it locally](README.md#try-it-locally) for the basic tools and optional Nix setup. If you use the default flake, the compiler and OpenSSL paths are already configured.
+
+For a manual TLS setup, set `BLOOD_CC` to a compiler that can find the OpenSSL headers and libraries. Blood can clear compiler search paths before compiling the native adapter. If OpenSSL is outside the system paths, use a small wrapper to set them when Clang runs.
+
+For example, on macOS with Homebrew’s `openssl@3` installed, run this from the repository root.
 
 ```sh
-export BLOOD_NO_VERDICT_CACHE=1 BLOOD_OFFLINE=1
-nix develop .#core -c just test-core
-nix develop -c just test
-nix develop -c just test-lifetime
+mkdir -p .work
+openssl_prefix="$(brew --prefix openssl@3)"
+export PATH="$openssl_prefix/bin:$PATH"
+cat > .work/openssl-cc <<SH
+#!/bin/sh
+export CPATH="$openssl_prefix/include"
+export LIBRARY_PATH="$openssl_prefix/lib"
+exec /usr/bin/clang "\$@"
+SH
+chmod +x .work/openssl-cc
+export BLOOD_CC="$PWD/.work/openssl-cc"
+```
+
+The wrapper stays in the ignored `.work` directory. In a new shell, set `PATH` and `BLOOD_CC` again or use the default flake.
+
+## Pick the smallest useful test
+
+Run from the repository root. To force a fresh offline test run, set `BLOOD_NO_VERDICT_CACHE=1` and `BLOOD_OFFLINE=1` in the test shell.
+
+```sh
+just test-core
+just test
+just test-lifetime
 ```
 
 - **Parser and transport** — Add a focused test in [the decoder](packages/rill/src) or the [loopback fixtures](tests). Check split input, end of stream, early cancellation and the next request on a reused connection where relevant.

@@ -2,6 +2,12 @@
 
 Under a shared bandwidth limit the readers often finish at about the same speed. On uncapped local connections the order depends on the platform, the sink and when the test runs. The [buffered read comparison](#choosing-a-read-method) includes two runs of identical Mac binaries with very different results. These are small, local experiments.
 
+## Benchmark setup
+
+Start with the [TLS test environment](CONTRIBUTING.md#test-environment). The comparison also needs libcurl headers and libraries. Set `RILL_CURL_INCLUDE` to the directory containing `curl/curl.h` and `RILL_CURL_LIB` to the library directory. The macOS control also uses the system libcurl.
+
+For the pinned comparison builds, enter `nix develop .#bench` once. This adds the libcurl paths to the normal test environment. Use a shell with network access for the first fetch of optional packages.
+
 ## Blood 0.0.28 and HTTPS
 
 The [optional reactor control](tests/upstream) now accepts HTTPS using Blood’s [tls.awslc](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/tls/awslc/README.md) with its pinned native AWS-LC library. HTTP continues to use `tls.Disabled`. The control accepts only a fixed loopback resource and takes the temporary CA on the command line. The [smoke check](tests/check_reactor.py) verifies HTTP and HTTPS reuse, payloads and rejection of the wrong authority or address. This dependency and the temporary trust store are confined to the comparison. The normal Rill packages have no new dependencies.
@@ -28,10 +34,9 @@ On the same Apple Silicon host, 12 rounds of each of the 15 cases produced 720 c
 
 For the capped single HTTPS file the median maximum resident set was 7.36 MiB for Rill, 3.88 for Blood, 7.53 for system curl and 13.45 for pinned curl. The CPU measurements include process startup, the read loop and file writes. In three-file cases CPU sums three processes. The controls differ in TLS backend and startup cost. The first-party client uses a loopback IP while the others use the same address with a localhost authority. The generated certificate covers both. These observations cannot isolate the cost of the parser or predict Internet download rates, battery lifetime or end-to-end app performance. The Mac also did other work during this run.
 
-Reproduce on Apple Silicon from the pinned bench shell. The first fetch of Blood's optional packages and AWS-LC archive needs network access.
+Run from the repository root on Apple silicon after the [benchmark setup](#benchmark-setup). The first fetch of Blood's optional packages and AWS-LC archive needs network access.
 
 ```sh
-nix develop .#bench
 just plain tls controls reactor
 python3 -Bu tests/bench.py --nix --blood --rounds 12 > .work/clients28.jsonl
 python3 -B tests/results.py --expect 720 .work/clients28.jsonl > .work/clients28.csv
@@ -96,7 +101,7 @@ The wall clock spans process start through exit, including the wrapper. CPU is s
 
 ## Reproduce
 
-From the repository root, enter `nix develop .#bench`. The optional upstream comparison uses the committed package lock. The initial fetch can require network access. The test server itself binds only to loopback.
+Follow the [benchmark setup](#benchmark-setup) and run from the repository root. The optional upstream comparison uses the committed package lock. The initial fetch can require network access. The test server itself binds only to loopback.
 
 ```sh
 just test
@@ -105,7 +110,7 @@ just controls
 .work/control-nix --version
 ```
 
-On macOS, run the following in that shell.
+On macOS, continue in the same environment.
 
 ```sh
 just reactor
@@ -152,7 +157,7 @@ On Linux, the buffered method improved the HTTPS median while costing throughput
 
 On both hosts the [loopback checks](tests/loopback.py) tested each method on two stepped sources. The server withheld the next tiny piece until the destination contained the last one. Both methods also passed the [conditional restart tests](tests/interruption.py). Each completed one 8,192-response session per transport with six descriptors in every sample. The largest observed RSS spread was 80 KiB across these eight sessions.
 
-From the same benchmark shell on either platform, run the following. Record each pass in a separate file.
+Run these commands on either platform after the [benchmark setup](#benchmark-setup). Record each pass in a separate file.
 
 ```sh
 just test test-lifetime controls
@@ -179,7 +184,7 @@ These are **median milliseconds**, from opening the network pool through the las
 
 With delayed headers, the median time between the first and last GET arriving at the server in a warm group fell from 65.10 to 0.18 ms on the Mac and from 51.71 to 0.25 ms on Linux. That is the useful result. At a fixed delivery cap, neither reader improved overall throughput. The late-body condition delayed one response by 35 ms and paced the other two. Whole-batch time does not measure how quickly either of the faster files can make progress individually.
 
-From the benchmark shell on either platform, run the following. The output also covers plain HTTP and includes CPU time, memory, first payload and arrival times for each group.
+Run these commands on either platform after the [benchmark setup](#benchmark-setup). The output also covers plain HTTP and includes CPU time, memory, first payload and arrival times for each group.
 
 ```sh
 just plain tls controls
